@@ -63,30 +63,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
                 const Divider(),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: <Widget>[
-                    const Text('Interface Language (EN / Arabic RTL)'),
-                    SegmentedButton<String>(
-                      segments: const <ButtonSegment<String>>[
-                        ButtonSegment<String>(
-                          value: 'en',
-                          label: Text('English'),
-                        ),
-                        ButtonSegment<String>(
-                          value: 'ar',
-                          label: Text('العربية'),
-                        ),
-                      ],
-                      selected: <String>{
-                        widget.sessionVm.locale.languageCode,
-                      },
-                      onSelectionChanged: (s) =>
-                          widget.sessionVm.setLocale(Locale(s.first)),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
                 if (user.role.canManageSettingsAndEmployees) ...<Widget>[
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,

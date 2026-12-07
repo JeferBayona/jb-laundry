@@ -179,7 +179,6 @@ class WorkflowStageModel {
     WorkflowStageModel(
       code: 'received',
       nameEn: 'Received',
-      nameAr: 'تم الاستلام',
       sequenceOrder: 1,
       colorHex: '#2563EB',
       triggersNotification: 'order_received',
@@ -187,28 +186,24 @@ class WorkflowStageModel {
     WorkflowStageModel(
       code: 'processing',
       nameEn: 'Processing',
-      nameAr: 'قيد المعالجة',
       sequenceOrder: 2,
       colorHex: '#7C3AED',
     ),
     WorkflowStageModel(
       code: 'washing',
       nameEn: 'Washing',
-      nameAr: 'قيد الغسيل',
       sequenceOrder: 3,
       colorHex: '#0891B2',
     ),
     WorkflowStageModel(
       code: 'ironing',
       nameEn: 'Ironing',
-      nameAr: 'قيد الكي',
       sequenceOrder: 4,
       colorHex: '#D97706',
     ),
     WorkflowStageModel(
       code: 'ready',
       nameEn: 'Ready for Collection',
-      nameAr: 'جاهز للاستلام',
       sequenceOrder: 5,
       colorHex: '#16A34A',
       triggersNotification: 'order_ready',
@@ -216,7 +211,6 @@ class WorkflowStageModel {
     WorkflowStageModel(
       code: 'delivered',
       nameEn: 'Delivered',
-      nameAr: 'تم التسليم',
       sequenceOrder: 6,
       colorHex: '#475569',
       isTerminal: true,

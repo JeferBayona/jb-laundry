@@ -190,54 +190,27 @@
       synced: "Cloud Synced",
       offlineQ: "Offline Queue",
       readOnlyMsg: "Subscription Expired — Read-Only Mode active. Historical invoices and CSV export remain open. Renew in Settings to create new bills."
-    },
-    ar: {
-      brand: "جي بي للمغاسل",
-      tagline: "فوترة سهلة. تتبع ذكي. عمل أفضل.",
-      signIn: "تسجيل الدخول",
-      registerShop: "تسجيل مغسلة جديدة",
-      dashboard: "الرئيسية",
-      newBilling: "فاتورة جديدة",
-      orders: "الطلبات",
-      customers: "العملاء",
-      reports: "التقارير",
-      settings: "الإعدادات",
-      todayOrders: "طلبات اليوم",
-      todaySales: "مبيعات اليوم",
-      pending: "قيد الانتظار",
-      processing: "قيد المعالجة",
-      ready: "جاهز للاستلام",
-      delivered: "تم التسليم",
-      outstanding: "مدفوعات مستحقة",
-      walkIn: "عميل مباشر",
-      saveAndPrint: "حفظ الطلب وطباعة الإيصال",
-      payFull: "دفع كامل",
-      payPartial: "دفع جزئي",
-      payLater: "الدفع لاحقاً",
-      synced: "متصل بالسحابة",
-      offlineQ: "بانتظار المزامنة",
-      readOnlyMsg: "انتهى الاشتراك — وضع القراءة فقط مفعل. الفواتير السابقة وتصدير CSV متاحة. جدد الاشتراك لإنشاء طلبات جديدة."
     }
   };
 
   const DEFAULT_STAGES = [
-    { code: "received",   en: "Received",             ar: "تم الاستلام",   color: "#2563EB", notif: "order_received" },
-    { code: "processing", en: "Processing",           ar: "قيد المعالجة",  color: "#7C3AED", notif: null },
-    { code: "washing",    en: "Washing",              ar: "قيد الغسيل",    color: "#0891B2", notif: null },
-    { code: "ironing",    en: "Ironing",              ar: "قيد الكي",      color: "#D97706", notif: null },
-    { code: "ready",      en: "Ready for Collection", ar: "جاهز للاستلام", color: "#16A34A", notif: "order_ready" },
-    { code: "delivered",  en: "Delivered",            ar: "تم التسليم",    color: "#475569", notif: null }
+    { code: "received",   en: "Received",             color: "#2563EB", notif: "order_received" },
+    { code: "processing", en: "Processing",           color: "#7C3AED", notif: null },
+    { code: "washing",    en: "Washing",              color: "#0891B2", notif: null },
+    { code: "ironing",    en: "Ironing",              color: "#D97706", notif: null },
+    { code: "ready",      en: "Ready for Collection", color: "#16A34A", notif: "order_ready" },
+    { code: "delivered",  en: "Delivered",            color: "#475569", notif: null }
   ];
 
   const DEFAULT_CATALOG = [
-    { id: 1, en: "Regular Load (Kg)", ar: "ملابس عادية (كجم)", svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_kg", rate: 25.00 },
-    { id: 2, en: "Shirt",             ar: "قميص",             svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_piece", rate: 35.00 },
-    { id: 3, en: "Trousers",          ar: "بنطلون",           svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_piece", rate: 40.00 },
-    { id: 4, en: "Abaya",             ar: "عباية",            svcEn: "Washing",           svcAr: "غسيل فقط", unit: "per_piece", rate: 90.00 },
-    { id: 5, en: "Kandura",           ar: "كندورة",           svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_piece", rate: 85.00 },
-    { id: 6, en: "Blanket",           ar: "بطانية",           svcEn: "Washing",           svcAr: "غسيل فقط", unit: "per_piece", rate: 180.00 },
-    { id: 7, en: "Bedsheet",          ar: "ملاءة سرير",       svcEn: "Washing",           svcAr: "غسيل فقط", unit: "per_piece", rate: 100.00 },
-    { id: 8, en: "Suit (2-Pc)",       ar: "بدلة رسمية",       svcEn: "Dry Cleaning",      svcAr: "تنظيف جاف", unit: "per_piece", rate: 350.00 }
+    { id: 1, en: "Regular Load (Kg)", svcEn: "Washing & Ironing", unit: "per_kg", rate: 25.00 },
+    { id: 2, en: "Shirt / Polo",      svcEn: "Washing & Ironing", unit: "per_piece", rate: 35.00 },
+    { id: 3, en: "Pants / Trousers",  svcEn: "Washing & Ironing", unit: "per_piece", rate: 40.00 },
+    { id: 4, en: "Jacket / Hoodie",   svcEn: "Washing",           unit: "per_piece", rate: 90.00 },
+    { id: 5, en: "Dress / Barong",    svcEn: "Washing & Ironing", unit: "per_piece", rate: 85.00 },
+    { id: 6, en: "Blanket / Comforter", svcEn: "Washing",         unit: "per_piece", rate: 180.00 },
+    { id: 7, en: "Bedsheet",          svcEn: "Washing",           unit: "per_piece", rate: 100.00 },
+    { id: 8, en: "Suit (2-Pc)",       svcEn: "Dry Cleaning",      unit: "per_piece", rate: 350.00 }
   ];
 
   function createInitialState() {
@@ -300,7 +273,9 @@
         raw = localStorage.getItem(STORE_KEY) || "";
       }
       if (raw) {
-        return Object.assign(createInitialState(), JSON.parse(raw));
+        const merged = Object.assign(createInitialState(), JSON.parse(raw));
+        merged.locale = "en";
+        return merged;
       }
     } catch (e) {}
     return createInitialState();
@@ -684,8 +659,8 @@
   }
 
   function render() {
-    document.documentElement.lang = state.locale;
-    document.documentElement.dir = state.locale === "ar" ? "rtl" : "ltr";
+    document.documentElement.lang = "en";
+    document.documentElement.dir = "ltr";
     const root = document.getElementById("app");
 
     if (!state.currentUser) {
@@ -714,7 +689,6 @@
           '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now">' +
             (pendingQ === 0 && cloudConnected ? '🟢 ' + t("synced") : (pendingQ === 0 ? '⚪ Local Ready (Tap Sync)' : '🟠 ' + t("offlineQ") + ' (' + pendingQ + ')')) +
           '</button>' +
-          '<button class="pill pill-lang" id="btn-toggle-lang">' + (state.locale === "en" ? "عربي" : "EN") + '</button>' +
         '</div>' +
       '</div>' +
       (isReadOnly() ? '<div class="readonly-banner">🔒 ' + escapeHtml(t("readOnlyMsg")) + '</div>' : '') +
@@ -733,7 +707,6 @@
         '<div class="card" style="padding:22px">' +
           '<div class="row-between" style="margin-bottom:10px">' +
             '<span style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:1px">JB TECHNOLOGIES LLC</span>' +
-            '<button class="btn btn-outline btn-sm" id="auth-lang-btn">' + (state.locale === "en" ? "العربية" : "English") + '</button>' +
           '</div>' +
           '<h1 style="margin:0 0 4px;font-size:24px">' + escapeHtml(t("brand")) + '</h1>' +
           '<p style="margin:0 0 18px;color:var(--slate-500);font-size:13px">' + escapeHtml(t("tagline")) + '</p>' +
@@ -830,8 +803,8 @@
           '<div class="garment-grid">' +
             state.catalog.map(item => {
               const inCart = ui.cart.find(c => c.id === item.id);
-              const name = state.locale === "ar" && item.ar ? item.ar : item.en;
-              const svc = state.locale === "ar" && item.svcAr ? item.svcAr : item.svcEn;
+              const name = item.en;
+              const svc = item.svcEn;
               return (
                 '<button class="garment-btn ' + (inCart ? 'active' : '') + '" data-add-garment="' + item.id + '">' +
                   (inCart ? '<span class="garment-badge">' + (item.unit === "per_kg" ? inCart.qty.toFixed(1) + ' kg' : inCart.qty) + '</span>' : '') +
@@ -928,7 +901,7 @@
           '<button class="chip ' + (!ui.stageFilter ? 'active' : '') + '" data-stage-filter="">All (' + state.orders.length + ')</button>' +
           state.stages.map(s =>
             '<button class="chip ' + (ui.stageFilter === s.code ? 'active' : '') + '" data-stage-filter="' + s.code + '">' +
-              escapeHtml(state.locale === "ar" ? s.ar : s.en) +
+              escapeHtml(s.en) +
             '</button>'
           ).join("") +
         '</div>' +
@@ -943,7 +916,7 @@
               '<div class="card">' +
                 '<div class="row-between">' +
                   '<div style="font-size:18px;font-weight:800">' + escapeHtml(o.orderNumber) + ' <span style="font-size:12px;color:var(--slate-500);font-weight:600">(' + escapeHtml(o.invoiceNumber) + ')</span></div>' +
-                  '<span class="stage-badge" style="background:' + curStage.color + '">' + escapeHtml(state.locale === "ar" ? curStage.ar : curStage.en) + '</span>' +
+                  '<span class="stage-badge" style="background:' + curStage.color + '">' + escapeHtml(curStage.en) + '</span>' +
                 '</div>' +
                 '<div style="margin-top:6px;font-weight:700">' + escapeHtml(o.customerName) + (o.customerMobile ? ' · ' + escapeHtml(o.customerMobile) : '') + '</div>' +
                 '<div style="font-size:12px;color:var(--slate-500);margin-top:3px">' +
@@ -954,7 +927,7 @@
                 '</div>' +
                 '<div class="chips" style="margin-top:10px">' +
                   (nextStage && !isReadOnly()
-                    ? '<button class="btn btn-primary btn-sm" style="background:' + nextStage.color + '" data-advance-order="' + o.id + '">➔ Move to ' + escapeHtml(state.locale === "ar" ? nextStage.ar : nextStage.en) + '</button>'
+                    ? '<button class="btn btn-primary btn-sm" style="background:' + nextStage.color + '" data-advance-order="' + o.id + '">➔ Move to ' + escapeHtml(nextStage.en) + '</button>'
                     : '') +
                   (canRole("payments") && o.balanceDue > 0 && !isReadOnly()
                     ? '<button class="btn btn-outline btn-sm" data-pay-order="' + o.id + '">💳 Collect Balance</button>'
@@ -1221,9 +1194,6 @@
   }
 
   function bindAuthEvents() {
-    const langBtn = document.getElementById("auth-lang-btn");
-    if (langBtn) langBtn.onclick = () => { state.locale = state.locale === "en" ? "ar" : "en"; persist(); render(); };
-
     const swReg = document.getElementById("btn-switch-reg");
     if (swReg) swReg.onclick = () => { ui.authMode = "register"; render(); };
 
@@ -1355,9 +1325,6 @@
   }
 
   function bindAppEvents() {
-    const langBtn = document.getElementById("btn-toggle-lang");
-    if (langBtn) langBtn.onclick = () => { state.locale = state.locale === "en" ? "ar" : "en"; persist(); render(); };
-
     const syncBtn = document.getElementById("btn-sync-now");
     if (syncBtn) syncBtn.onclick = () => {
       if (!state.shop.apiBaseUrl) toast("Set Cloud API URL in Settings to sync.");

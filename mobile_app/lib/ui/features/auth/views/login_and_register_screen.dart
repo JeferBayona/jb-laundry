@@ -51,39 +51,14 @@ class _LoginAndRegisterScreenState extends State<LoginAndRegisterScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: <Widget>[
-                              const Text(
-                                'JB TECHNOLOGIES LLC',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 1.1,
-                                  color: Color(0xFF0284C7),
-                                ),
-                              ),
-                              SegmentedButton<String>(
-                                segments: const <ButtonSegment<String>>[
-                                  ButtonSegment<String>(
-                                    value: 'en',
-                                    label: Text('EN'),
-                                  ),
-                                  ButtonSegment<String>(
-                                    value: 'ar',
-                                    label: Text('عربي'),
-                                  ),
-                                ],
-                                selected: <String>{
-                                  widget.sessionVm.locale.languageCode,
-                                },
-                                onSelectionChanged: (s) {
-                                  _selectedLocale = s.first;
-                                  widget.sessionVm
-                                      .setLocale(Locale(_selectedLocale));
-                                },
-                              ),
-                            ],
+                          const Text(
+                            'JB TECHNOLOGIES LLC',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 1.1,
+                              color: Color(0xFF0284C7),
+                            ),
                           ),
                           const SizedBox(height: 12),
                           Text(
