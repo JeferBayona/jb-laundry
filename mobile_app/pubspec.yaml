@@ -1,0 +1,38 @@
+name: jb_laundry
+description: JB Laundry — Simple POS Billing, Smart Order Tracking & WhatsApp Notifications (JB Technologies LLC)
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: ^0.19.0
+  http: ^1.2.2
+  sqflite: ^2.4.1
+  path: ^1.9.0
+  shared_preferences: ^2.3.3
+  flutter_secure_storage: ^9.2.2
+  connectivity_plus: ^6.1.0
+  uuid: ^4.5.1
+  pdf: ^3.11.1
+  printing: ^5.13.4
+  qr_flutter: ^4.1.0
+  mobile_scanner: ^6.0.2
+  print_bluetooth_thermal: ^1.1.4
+  share_plus: ^10.1.2
+  url_launcher: ^6.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  sqflite_common_ffi: ^2.3.4
+
+flutter:
+  uses-material-design: true
+  generate: true

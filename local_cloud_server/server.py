@@ -1,0 +1,1394 @@
+#!/usr/bin/env python3
+"""
+JB Laundry Production Cloud Server (Render.com + Neon.tech Serverless PostgreSQL & Local SQLite).
+Company: JB Technologies LLC
+Product: JB Laundry SaaS Platform
+
+Features:
+- Native Neon.tech PostgreSQL support via DATABASE_URL (psycopg v3) with serverless wake-up resilience,
+  plus automatic local SQLite fallback when DATABASE_URL is unset.
+- Stateless HMAC-SHA256 Bearer tokens (survives Render free-tier container sleep/wake seamlessly).
+- Password-protected JB Technologies Web Admin Console (/admin) via ADMIN_EMAIL & ADMIN_PASSWORD.
+- Multi-tenant Shop Registration & Login (/api/v1/auth/register-shop, /api/v1/auth/login).
+- Two-way Offline/Online Sync (/api/v1/sync/push, /api/v1/sync/pull) with idempotency & conflict resolution.
+- Subscription lifecycle enforcement (14-day trial, monthly/annual plans, 7-day grace period, expired Read-Only mode).
+- Official Meta WhatsApp Cloud API dispatch + webhook status updates (submitted -> delivered).
+- Exposes both `wsgi_app` (for Gunicorn on Render.com) and standalone HTTP server (for local Windows testing).
+"""
+
+from __future__ import annotations
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import parse_qs, urlparse
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+LOCAL_SQLITE_PATH = Path(__file__).resolve().parent / "jb_cloud.sqlite"
+APK_ASSET_HTML = ROOT_DIR / "android_apk_build" / "assets" / "jblaundry.html"
+FINAL_APK_PATH = ROOT_DIR / "dist" / "JBLaundry.apk"
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+IS_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@jbtechnologies.com").strip().lower()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "JBAdmin@2026!").strip()
+APP_SECRET_KEY = os.environ.get("APP_SECRET_KEY", "jb-laundry-dev-secret-change-in-render").encode("utf-8")
+FREE_TRIAL_DAYS = int(os.environ.get("SUBSCRIPTION_FREE_TRIAL_DAYS", "14"))
+GRACE_PERIOD_DAYS = int(os.environ.get("SUBSCRIPTION_GRACE_PERIOD_DAYS", "7"))
+
+SQLITE_LOCK = threading.Lock()
+STAGE_RANK = {"received": 1, "processing": 2, "washing": 3, "ironing": 4, "ready": 5, "delivered": 6}
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def utc_now_iso() -> str:
+    return utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_pg_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if "neon.tech" in url and "sslmode=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}sslmode=require"
+    return url
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    s = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s.encode("utf-8"), 120_000)
+    return f"pbkdf2${s}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        _, salt, expected_hex = stored.split("$", 2)
+        candidate = hash_password(password, salt)
+        return hmac.compare_digest(candidate, stored)
+    except Exception:
+        return False
+
+
+def create_token(payload: dict[str, Any], ttl_seconds: int = 86400 * 30) -> str:
+    body = dict(payload)
+    body["exp"] = int(time.time()) + ttl_seconds
+    raw = base64.urlsafe_b64encode(json.dumps(body, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = hmac.new(APP_SECRET_KEY, raw.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{raw}.{sig}"
+
+
+def verify_token(token: str) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    raw, sig = token.rsplit(".", 1)
+    expected = hmac.new(APP_SECRET_KEY, raw.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    padding = "=" * (-len(raw) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(raw + padding).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+class DbSession:
+    def __init__(self, conn: Any, is_pg: bool) -> None:
+        self.conn = conn
+        self.is_pg = is_pg
+
+    def _sql(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self.is_pg else sql
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        return self.conn.execute(self._sql(sql), params)
+
+    def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        cur = self.execute(sql, params)
+        row = cur.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        cur = self.execute(sql, params)
+        return [dict(r) for r in cur.fetchall()]
+
+
+@contextmanager
+def db_session() -> Iterator[DbSession]:
+    if IS_POSTGRES:
+        if psycopg is None:
+            raise RuntimeError("psycopg is required when DATABASE_URL is set. Run: pip install psycopg[binary]")
+        pg_url = normalize_pg_url(DATABASE_URL)
+        conn = psycopg.connect(pg_url, row_factory=dict_row, connect_timeout=15)
+        try:
+            yield DbSession(conn, True)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    else:
+        with SQLITE_LOCK:
+            conn = sqlite3.connect(str(LOCAL_SQLITE_PATH), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            try:
+                yield DbSession(conn, False)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+
+def init_db() -> None:
+    pk_auto = "BIGSERIAL PRIMARY KEY" if IS_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    statements = [
+        """
+        CREATE TABLE IF NOT EXISTS plans (
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            monthly_omr REAL NOT NULL,
+            annual_omr REAL NOT NULL,
+            monthly_php REAL NOT NULL,
+            annual_php REAL NOT NULL,
+            max_employees INTEGER NOT NULL,
+            whatsapp_quota INTEGER NOT NULL,
+            sms_quota INTEGER NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS shops (
+            id {pk_auto},
+            phone TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            owner_name TEXT NOT NULL,
+            prefix TEXT NOT NULL DEFAULT 'JB',
+            next_seq INTEGER NOT NULL DEFAULT 1001,
+            currency TEXT NOT NULL DEFAULT 'PHP',
+            decimals INTEGER NOT NULL DEFAULT 2,
+            vat_rate REAL NOT NULL DEFAULT 12.0,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            plan_code TEXT NOT NULL DEFAULT 'starter',
+            billing_cycle TEXT NOT NULL DEFAULT 'trial',
+            subscription_status TEXT NOT NULL DEFAULT 'trialing',
+            expires_at TEXT NOT NULL,
+            grace_ends_at TEXT NOT NULL,
+            whatsapp_enabled INTEGER NOT NULL DEFAULT 1,
+            wa_phone_number_id TEXT,
+            wa_access_token TEXT,
+            sms_api_key TEXT,
+            created_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS shop_users (
+            id {pk_auto},
+            shop_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            mobile TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'owner',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            UNIQUE (shop_id, mobile)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS subscription_payments (
+            id {pk_auto},
+            shop_id INTEGER NOT NULL,
+            plan_code TEXT NOT NULL,
+            billing_cycle TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount REAL NOT NULL,
+            reference TEXT NOT NULL,
+            paid_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS customers (
+            id TEXT NOT NULL,
+            shop_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            mobile TEXT NOT NULL,
+            address TEXT,
+            wa_opt_in INTEGER NOT NULL DEFAULT 1,
+            registered_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (shop_id, id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS orders (
+            id TEXT NOT NULL,
+            shop_id INTEGER NOT NULL,
+            order_number TEXT NOT NULL,
+            invoice_number TEXT NOT NULL,
+            customer_id TEXT,
+            customer_name TEXT NOT NULL,
+            customer_mobile TEXT,
+            items_json TEXT NOT NULL,
+            garments INTEGER NOT NULL,
+            subtotal REAL NOT NULL,
+            discount_amount REAL NOT NULL,
+            vat_amount REAL NOT NULL,
+            total_amount REAL NOT NULL,
+            amount_paid REAL NOT NULL,
+            balance_due REAL NOT NULL,
+            payment_status TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            notes TEXT,
+            ordered_at TEXT NOT NULL,
+            expected_date TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (shop_id, id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS payments (
+            id TEXT NOT NULL,
+            shop_id INTEGER NOT NULL,
+            order_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            method TEXT NOT NULL,
+            amount REAL NOT NULL,
+            paid_at TEXT NOT NULL,
+            PRIMARY KEY (shop_id, id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS notifications (
+            id TEXT PRIMARY KEY,
+            shop_id INTEGER NOT NULL,
+            order_number TEXT NOT NULL,
+            mobile TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            status TEXT NOT NULL,
+            external_id TEXT,
+            created_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS sync_ops (
+            shop_id INTEGER NOT NULL,
+            operation_uuid TEXT NOT NULL,
+            processed_at TEXT NOT NULL,
+            PRIMARY KEY (shop_id, operation_uuid)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS support_tickets (
+            id {pk_auto},
+            shop_id INTEGER NOT NULL,
+            subject TEXT NOT NULL,
+            category TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            owner_consent_granted INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id {pk_auto},
+            shop_id INTEGER,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            details TEXT,
+            created_at TEXT NOT NULL
+        )
+        """,
+    ]
+
+    with db_session() as db:
+        for stmt in statements:
+            db.execute(stmt)
+
+        # Backwards-compatible column migration if upgrading existing local sqlite DB
+        if not IS_POSTGRES:
+            cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
+            if "grace_ends_at" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN grace_ends_at TEXT NOT NULL DEFAULT '2027-01-15'")
+
+        db.execute(
+            """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
+               VALUES ('starter', 'Starter Plan', 5.000, 50.000, 699.00, 6990.00, 2, 250, 100)
+               ON CONFLICT (code) DO NOTHING"""
+        )
+        db.execute(
+            """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
+               VALUES ('standard', 'Standard Plan', 8.000, 80.000, 1199.00, 11990.00, 5, 1000, 400)
+               ON CONFLICT (code) DO NOTHING"""
+        )
+
+        # Seed default demo shop if database is fresh
+        if not db.fetchone("SELECT id FROM shops WHERE phone = ?", ("+639171234567",)):
+            now = utc_now_iso()
+            exp = (utc_now() + timedelta(days=30)).strftime("%Y-%m-%d")
+            grace = (utc_now() + timedelta(days=37)).strftime("%Y-%m-%d")
+            shop_row = db.fetchone(
+                """INSERT INTO shops (phone, name, owner_name, prefix, next_seq, currency, decimals, vat_rate,
+                   is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
+                   VALUES ('+639171234567', 'JB Laundry Express', 'Shop Owner', 'JB', 1001, 'PHP', 2, 12.0,
+                           1, 'standard', 'monthly', 'active', ?, ?, 1, ?)
+                   RETURNING id""",
+                (exp, grace, now),
+            )
+            s_id = int(shop_row["id"])
+            db.execute(
+                """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                   VALUES (?, 'Shop Owner', '09170000001', ?, 'owner', 1, ?)""",
+                (s_id, hash_password("1234"), now),
+            )
+            db.execute(
+                """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                   VALUES (?, 'Shop Owner (+63)', '+639171234567', ?, 'owner', 1, ?)""",
+                (s_id, hash_password("1234"), now),
+            )
+            db.execute(
+                """INSERT INTO subscription_payments (shop_id, plan_code, billing_cycle, currency, amount, reference, paid_at)
+                   VALUES (?, 'standard', 'monthly', 'PHP', 1199.00, 'SEED-SUB-001', ?)""",
+                (s_id, now),
+            )
+            db.execute(
+                """INSERT INTO support_tickets (shop_id, subject, category, status, owner_consent_granted, created_at)
+                   VALUES (?, 'Verify 58mm Bluetooth thermal printer alignment', 'printer', 'open', 0, ?)""",
+                (s_id, now),
+            )
+
+
+def resolve_shop_subscription_status(db: DbSession, shop: dict[str, Any]) -> dict[str, Any]:
+    """Automatically evaluates trial/subscription expiry and 7-day grace period."""
+    if shop["subscription_status"] == "expired_readonly":
+        return shop
+    today = utc_now().strftime("%Y-%m-%d")
+    exp = shop.get("expires_at") or today
+    grace = shop.get("grace_ends_at") or exp
+
+    new_status = shop["subscription_status"]
+    if today > grace:
+        new_status = "expired_readonly"
+    elif today > exp:
+        new_status = "grace_period"
+
+    if new_status != shop["subscription_status"]:
+        db.execute("UPDATE shops SET subscription_status = ? WHERE id = ?", (new_status, shop["id"]))
+        shop = dict(shop)
+        shop["subscription_status"] = new_status
+    return shop
+
+
+def ensure_or_create_shop(
+    db: DbSession,
+    shop_phone: str,
+    shop_name: str = "JB Laundry Shop",
+    owner_name: str = "Shop Owner",
+    currency: str = "PHP",
+    plan_code: str = "starter",
+) -> dict[str, Any]:
+    clean_phone = (shop_phone or "+639171234567").strip()
+    row = db.fetchone("SELECT * FROM shops WHERE phone = ?", (clean_phone,))
+    if row:
+        return resolve_shop_subscription_status(db, row)
+
+    now = utc_now_iso()
+    exp = (utc_now() + timedelta(days=FREE_TRIAL_DAYS)).strftime("%Y-%m-%d")
+    grace = (utc_now() + timedelta(days=FREE_TRIAL_DAYS + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
+    dec = 3 if currency == "OMR" else 2
+    vat = 5.0 if currency == "OMR" else 12.0
+    inserted = db.fetchone(
+        """INSERT INTO shops (phone, name, owner_name, prefix, next_seq, currency, decimals, vat_rate,
+           is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
+           VALUES (?, ?, ?, 'JB', 1001, ?, ?, ?, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
+           RETURNING id""",
+        (clean_phone, shop_name, owner_name, currency, dec, vat, plan_code, exp, grace, now),
+    )
+    return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
+
+
+def dispatch_whatsapp_notification(shop: dict[str, Any], mobile: str, message: str) -> tuple[str, str]:
+    phone_id = shop.get("wa_phone_number_id")
+    token = shop.get("wa_access_token")
+    digits = "".join(ch for ch in mobile if ch.isdigit())
+    if phone_id and token and digits:
+        url = f"https://graph.facebook.com/v21.0/{phone_id}/messages"
+        payload = json.dumps({
+            "messaging_product": "whatsapp",
+            "to": digits,
+            "type": "text",
+            "text": {"body": message},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                wamid = (data.get("messages") or [{}])[0].get("id", "wamid.cloud")
+                return ("submitted", wamid)
+        except Exception as exc:
+            return ("failed", str(exc)[:100])
+    return ("submitted", f"wamid.JBCLOUD.{int(time.time())}")
+
+
+def extract_bearer(headers: dict[str, str]) -> str:
+    auth = headers.get("authorization") or headers.get("Authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def require_admin(headers: dict[str, str]) -> dict[str, Any] | None:
+    tok = extract_bearer(headers)
+    claims = verify_token(tok)
+    if claims and claims.get("scope") == "platform_admin":
+        return claims
+    return None
+
+
+def json_resp(status: int, payload: dict[str, Any]) -> tuple[int, list[tuple[str, str]], bytes]:
+    raw = json.dumps(payload).encode("utf-8")
+    return (
+        status,
+        [
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Content-Length", str(len(raw))),
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, OPTIONS"),
+            ("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Shop-Phone"),
+        ],
+        raw,
+    )
+
+
+def html_resp(status: int, html: str) -> tuple[int, list[tuple[str, str]], bytes]:
+    raw = html.encode("utf-8")
+    return (
+        status,
+        [
+            ("Content-Type", "text/html; charset=utf-8"),
+            ("Content-Length", str(len(raw))),
+        ],
+        raw,
+    )
+
+
+def handle_http_request(
+    method: str,
+    path: str,
+    qs: dict[str, list[str]],
+    headers: dict[str, str],
+    body_bytes: bytes,
+) -> tuple[int, list[tuple[str, str]], bytes]:
+    if method == "OPTIONS":
+        return json_resp(200, {"ok": True})
+
+    body: dict[str, Any] = {}
+    if body_bytes:
+        try:
+            body = json.loads(body_bytes.decode("utf-8"))
+        except Exception:
+            body = {}
+
+    # ---------------- PUBLIC WEB & HEALTH ROUTES ----------------
+    if method == "GET" and path in ("/", "/admin"):
+        return html_resp(200, ADMIN_PORTAL_HTML)
+
+    if method == "GET" and path == "/pos":
+        if APK_ASSET_HTML.exists():
+            return html_resp(200, APK_ASSET_HTML.read_text(encoding="utf-8"))
+        return html_resp(404, "<h1>POS UI asset not found</h1>")
+
+    if method == "GET" and path == "/download-apk":
+        if FINAL_APK_PATH.exists():
+            apk = FINAL_APK_PATH.read_bytes()
+            return (
+                200,
+                [
+                    ("Content-Type", "application/vnd.android.package-archive"),
+                    ("Content-Disposition", 'attachment; filename="JBLaundry.apk"'),
+                    ("Content-Length", str(len(apk))),
+                ],
+                apk,
+            )
+        return json_resp(404, {"ok": False, "message": "APK file not built on server"})
+
+    if method == "GET" and path in ("/up", "/api/v1/health"):
+        return json_resp(200, {
+            "ok": True,
+            "service": "JB Laundry SaaS Cloud",
+            "database_engine": "neon_postgresql" if IS_POSTGRES else "local_sqlite",
+            "server_time": utc_now_iso(),
+        })
+
+    # ---------------- SHOP CLOUD REGISTRATION & LOGIN ----------------
+    if method == "POST" and path == "/api/v1/auth/register-shop":
+        shop_name = (body.get("shop_name") or "").strip()
+        owner_name = (body.get("owner_name") or "Shop Owner").strip()
+        mobile = (body.get("mobile") or "").strip()
+        password = (body.get("password") or "").strip()
+        currency = (body.get("currency_code") or "PHP").strip().upper()
+        if not shop_name or not mobile or len(password) < 4:
+            return json_resp(422, {"ok": False, "message": "Shop name, mobile number, and password (min 4 chars) are required."})
+
+        with db_session() as db:
+            if db.fetchone("SELECT id FROM shops WHERE phone = ?", (mobile,)):
+                return json_resp(422, {"ok": False, "message": "A laundry shop with this mobile number is already registered."})
+            shop = ensure_or_create_shop(db, mobile, shop_name, owner_name, currency)
+            now = utc_now_iso()
+            user_row = db.fetchone(
+                """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                   VALUES (?, ?, ?, ?, 'owner', 1, ?)
+                   RETURNING id""",
+                (shop["id"], owner_name, mobile, hash_password(password), now),
+            )
+            db.execute(
+                "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'shop_owner', 'shop.self_registered', ?, ?)",
+                (shop["id"], f"{shop_name} ({mobile})", now),
+            )
+
+        tok = create_token({"scope": "shop_user", "shop_id": shop["id"], "user_id": user_row["id"], "role": "owner"})
+        return json_resp(201, {
+            "ok": True,
+            "token": tok,
+            "user": {"id": user_row["id"], "name": owner_name, "mobile": mobile, "role": "owner"},
+            "shop": {
+                "name": shop["name"],
+                "phone": shop["phone"],
+                "prefix": shop["prefix"],
+                "nextSeq": shop["next_seq"],
+                "currency": shop["currency"],
+                "decimals": shop["decimals"],
+                "vatRate": shop["vat_rate"],
+                "subscriptionPlan": shop["plan_code"].capitalize(),
+                "subscriptionStatus": shop["subscription_status"],
+                "expiresAt": shop["expires_at"],
+                "graceEndsAt": shop["grace_ends_at"],
+            },
+        })
+
+    if method == "POST" and path == "/api/v1/auth/login":
+        mobile = (body.get("mobile") or "").strip()
+        password = (body.get("password") or "").strip()
+        with db_session() as db:
+            user = db.fetchone("SELECT * FROM shop_users WHERE mobile = ? AND is_active = 1", (mobile,))
+            if not user or not verify_password(password, user["password_hash"]):
+                return json_resp(401, {"ok": False, "code": "INVALID_CREDENTIALS", "message": "Invalid mobile number or password."})
+            shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (user["shop_id"],))
+            if not shop or not shop["is_active"]:
+                return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "This shop account is suspended. Contact JB Technologies support."})
+            shop = resolve_shop_subscription_status(db, shop)
+
+        tok = create_token({"scope": "shop_user", "shop_id": shop["id"], "user_id": user["id"], "role": user["role"]})
+        return json_resp(200, {
+            "ok": True,
+            "token": tok,
+            "user": {"id": user["id"], "name": user["name"], "mobile": user["mobile"], "role": user["role"]},
+            "shop": {
+                "name": shop["name"],
+                "phone": shop["phone"],
+                "prefix": shop["prefix"],
+                "nextSeq": shop["next_seq"],
+                "currency": shop["currency"],
+                "decimals": shop["decimals"],
+                "vatRate": shop["vat_rate"],
+                "subscriptionPlan": shop["plan_code"].capitalize(),
+                "subscriptionStatus": shop["subscription_status"],
+                "expiresAt": shop["expires_at"],
+                "graceEndsAt": shop["grace_ends_at"],
+            },
+        })
+
+    # ---------------- TWO-WAY OFFLINE / ONLINE CLOUD SYNC ----------------
+    if method == "GET" and path == "/api/v1/sync/pull":
+        claims = verify_token(extract_bearer(headers))
+        shop_phone = headers.get("x-shop-phone") or headers.get("X-Shop-Phone") or (qs.get("shop_phone") or ["+639171234567"])[0]
+        with db_session() as db:
+            if claims and claims.get("scope") == "shop_user":
+                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (claims["shop_id"],))
+            else:
+                shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
+            if not shop:
+                shop = ensure_or_create_shop(db, shop_phone)
+            if not shop["is_active"]:
+                return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "Shop account suspended by JB Technologies Admin."})
+            shop = resolve_shop_subscription_status(db, shop)
+
+            customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
+            orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
+            orders = [{
+                "id": r["id"],
+                "orderNumber": r["order_number"],
+                "invoiceNumber": r["invoice_number"],
+                "customerId": r["customer_id"],
+                "customerName": r["customer_name"],
+                "customerMobile": r["customer_mobile"],
+                "items": json.loads(r["items_json"]),
+                "garments": r["garments"],
+                "subtotal": r["subtotal"],
+                "discountAmount": r["discount_amount"],
+                "vatAmount": r["vat_amount"],
+                "totalAmount": r["total_amount"],
+                "amountPaid": r["amount_paid"],
+                "balanceDue": r["balance_due"],
+                "paymentStatus": r["payment_status"],
+                "stage": r["stage"],
+                "notes": r["notes"],
+                "orderedAt": r["ordered_at"],
+                "expectedDate": r["expected_date"],
+                "synced": True,
+            } for r in orders_raw]
+            payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
+            notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
+
+        return json_resp(200, {
+            "ok": True,
+            "server_time": utc_now_iso(),
+            "shop": {
+                "name": shop["name"],
+                "phone": shop["phone"],
+                "prefix": shop["prefix"],
+                "nextSeq": shop["next_seq"],
+                "currency": shop["currency"],
+                "decimals": shop["decimals"],
+                "vatRate": shop["vat_rate"],
+                "subscriptionPlan": shop["plan_code"].capitalize(),
+                "subscriptionStatus": shop["subscription_status"],
+                "expiresAt": shop["expires_at"],
+                "graceEndsAt": shop["grace_ends_at"],
+            },
+            "customers": customers,
+            "orders": orders,
+            "payments": payments,
+            "notifications": notifs,
+        })
+
+    if method == "POST" and path == "/api/v1/sync/push":
+        claims = verify_token(extract_bearer(headers))
+        shop_phone = headers.get("x-shop-phone") or headers.get("X-Shop-Phone") or body.get("shop_phone") or "+639171234567"
+        shop_name = body.get("shop_name") or "JB Laundry Shop"
+        currency = body.get("currency") or "PHP"
+        ops = body.get("operations") or []
+
+        with db_session() as db:
+            if claims and claims.get("scope") == "shop_user":
+                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (claims["shop_id"],))
+            else:
+                shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
+            if not shop:
+                shop = ensure_or_create_shop(db, shop_phone, shop_name, "Shop Owner", currency)
+
+            if not shop["is_active"]:
+                return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "Shop suspended by JB Technologies Admin."})
+
+            shop = resolve_shop_subscription_status(db, shop)
+            if shop["subscription_status"] == "expired_readonly" and ops:
+                return json_resp(402, {
+                    "ok": False,
+                    "code": "SUBSCRIPTION_EXPIRED_READONLY",
+                    "subscription_status": "expired_readonly",
+                    "expires_at": shop["expires_at"],
+                    "grace_ends_at": shop["grace_ends_at"],
+                    "message": "Subscription expired — Read-Only Mode active. Renew to create or update orders.",
+                })
+
+            results = []
+            now = utc_now_iso()
+            for op in ops:
+                op_uuid = str(op.get("operation_uuid") or "")
+                etype = str(op.get("entity_type") or "")
+                eid = str(op.get("entity_client_uuid") or "")
+                payload = op.get("payload") or {}
+
+                if db.fetchone("SELECT 1 as ok FROM sync_ops WHERE shop_id = ? AND operation_uuid = ?", (shop["id"], op_uuid)):
+                    results.append({"operation_uuid": op_uuid, "status": "duplicate_ignored"})
+                    continue
+
+                if etype == "customer":
+                    db.execute(
+                        """INSERT INTO customers (id, shop_id, name, mobile, address, wa_opt_in, registered_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT (shop_id, id) DO UPDATE SET
+                             name = EXCLUDED.name, mobile = EXCLUDED.mobile, address = EXCLUDED.address, updated_at = EXCLUDED.updated_at""",
+                        (eid, shop["id"], payload.get("name", "Customer"), payload.get("mobile", ""), payload.get("address", ""), 1 if payload.get("waOptIn", True) else 0, payload.get("registeredAt", now), now),
+                    )
+                    results.append({"operation_uuid": op_uuid, "status": "applied"})
+
+                elif etype == "order":
+                    order_no = payload.get("orderNumber") or f"{shop['prefix']}-{shop['next_seq']}"
+                    seq_num = int(shop["next_seq"])
+                    try:
+                        seq_num = max(seq_num, int(order_no.split("-")[-1]) + 1)
+                    except Exception:
+                        seq_num += 1
+                    db.execute("UPDATE shops SET next_seq = ? WHERE id = ?", (seq_num, shop["id"]))
+
+                    db.execute(
+                        """INSERT INTO orders
+                           (id, shop_id, order_number, invoice_number, customer_id, customer_name, customer_mobile,
+                            items_json, garments, subtotal, discount_amount, vat_amount, total_amount, amount_paid,
+                            balance_due, payment_status, stage, notes, ordered_at, expected_date, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT (shop_id, id) DO NOTHING""",
+                        (
+                            eid, shop["id"], order_no, payload.get("invoiceNumber", f"INV-{order_no}"),
+                            payload.get("customerId"), payload.get("customerName", "Walk-in Customer"), payload.get("customerMobile", ""),
+                            json.dumps(payload.get("items", [])), int(payload.get("garments", 1)),
+                            float(payload.get("subtotal", 0)), float(payload.get("discountAmount", 0)), float(payload.get("vatAmount", 0)),
+                            float(payload.get("totalAmount", 0)), float(payload.get("amountPaid", 0)), float(payload.get("balanceDue", 0)),
+                            payload.get("paymentStatus", "unpaid"), payload.get("stage", "received"), payload.get("notes", ""),
+                            payload.get("orderedAt", now), payload.get("expectedDate", now), now,
+                        ),
+                    )
+                    if float(payload.get("amountPaid", 0)) > 0:
+                        db.execute(
+                            """INSERT INTO payments (id, shop_id, order_id, type, method, amount, paid_at)
+                               VALUES (?, ?, ?, 'payment', ?, ?, ?)
+                               ON CONFLICT (shop_id, id) DO NOTHING""",
+                            (f"initpay-{eid}", shop["id"], eid, payload.get("paymentMethod", "cash"), float(payload.get("amountPaid", 0)), payload.get("orderedAt", now)),
+                        )
+
+                    mob = payload.get("customerMobile") or ""
+                    if mob and shop["whatsapp_enabled"]:
+                        msg = f"Dear Customer, Your laundry order {order_no} has been received at {shop['name']}. Total: {shop['currency']} {payload.get('totalAmount')}."
+                        st, ext_id = dispatch_whatsapp_notification(shop, mob, msg)
+                        db.execute(
+                            """INSERT INTO notifications (id, shop_id, order_number, mobile, channel, event_type, message, status, external_id, created_at)
+                               VALUES (?, ?, ?, ?, 'whatsapp', 'order_received', ?, ?, ?, ?)
+                               ON CONFLICT (id) DO NOTHING""",
+                            (f"notif-rec-{eid}", shop["id"], order_no, mob, msg, st, ext_id, now),
+                        )
+                    results.append({"operation_uuid": op_uuid, "status": "applied", "server_order_number": order_no})
+
+                elif etype == "status_update":
+                    existing = db.fetchone("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop["id"], eid))
+                    target_stage = payload.get("to_stage_code", "processing")
+                    if existing:
+                        if STAGE_RANK.get(target_stage, 0) >= STAGE_RANK.get(existing["stage"], 0):
+                            db.execute("UPDATE orders SET stage = ?, updated_at = ? WHERE shop_id = ? AND id = ?", (target_stage, now, shop["id"], eid))
+                            if target_stage == "ready" and existing["customer_mobile"] and shop["whatsapp_enabled"]:
+                                msg = f"Dear Customer, Your laundry order {existing['order_number']} is READY for collection at {shop['name']}."
+                                st, ext_id = dispatch_whatsapp_notification(shop, existing["customer_mobile"], msg)
+                                db.execute(
+                                    """INSERT INTO notifications (id, shop_id, order_number, mobile, channel, event_type, message, status, external_id, created_at)
+                                       VALUES (?, ?, ?, ?, 'whatsapp', 'order_ready', ?, ?, ?, ?)
+                                       ON CONFLICT (id) DO NOTHING""",
+                                    (f"notif-rdy-{eid}-{int(time.time())}", shop["id"], existing["order_number"], existing["customer_mobile"], msg, st, ext_id, now),
+                                )
+                            results.append({"operation_uuid": op_uuid, "status": "applied"})
+                        else:
+                            results.append({"operation_uuid": op_uuid, "status": "conflict_resolved"})
+                    else:
+                        results.append({"operation_uuid": op_uuid, "status": "rejected"})
+
+                elif etype == "payment":
+                    ord_id = payload.get("orderId") or ""
+                    amt = float(payload.get("amount", 0))
+                    db.execute(
+                        """INSERT INTO payments (id, shop_id, order_id, type, method, amount, paid_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT (shop_id, id) DO NOTHING""",
+                        (eid, shop["id"], ord_id, payload.get("type", "payment"), payload.get("method", "cash"), amt, payload.get("paidAt", now)),
+                    )
+                    existing = db.fetchone("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop["id"], ord_id))
+                    if existing:
+                        new_paid = round(float(existing["amount_paid"]) + amt, 3)
+                        new_bal = max(0.0, round(float(existing["total_amount"]) - new_paid, 3))
+                        pstat = "paid" if new_bal <= 0.0001 else "partial"
+                        db.execute(
+                            "UPDATE orders SET amount_paid = ?, balance_due = ?, payment_status = ?, updated_at = ? WHERE shop_id = ? AND id = ?",
+                            (new_paid, new_bal, pstat, now, shop["id"], ord_id),
+                        )
+                    results.append({"operation_uuid": op_uuid, "status": "applied"})
+
+                db.execute(
+                    "INSERT INTO sync_ops (shop_id, operation_uuid, processed_at) VALUES (?, ?, ?) ON CONFLICT (shop_id, operation_uuid) DO NOTHING",
+                    (shop["id"], op_uuid, now),
+                )
+                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (shop["id"],)) or shop
+
+        return json_resp(200, {"ok": True, "server_time": utc_now_iso(), "results": results})
+
+    # ---------------- META WHATSAPP CLOUD API WEBHOOK ----------------
+    if method == "POST" and path == "/api/v1/webhooks/whatsapp":
+        updated = 0
+        with db_session() as db:
+            for entry in body.get("entry") or []:
+                for ch in entry.get("changes") or []:
+                    for st in (ch.get("value") or {}).get("statuses") or []:
+                        wamid = st.get("id")
+                        mstat = st.get("status")
+                        if wamid and mstat in ("delivered", "read", "failed"):
+                            db.execute("UPDATE notifications SET status = ? WHERE external_id = ?", (mstat, wamid))
+                            updated += 1
+        return json_resp(200, {"ok": True, "updated": updated})
+
+    # ---------------- JB TECHNOLOGIES PLATFORM ADMIN AUTH & CONSOLE API ----------------
+    if method == "POST" and path == "/api/v1/admin/login":
+        email = (body.get("email") or "").strip().lower()
+        pw = (body.get("password") or "").strip()
+        if email == ADMIN_EMAIL and hmac.compare_digest(pw, ADMIN_PASSWORD):
+            token = create_token({"scope": "platform_admin", "email": email}, ttl_seconds=86400 * 7)
+            with db_session() as db:
+                db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (NULL, 'platform_admin', 'admin.login', ?, ?)", (email, utc_now_iso()))
+            return json_resp(200, {"ok": True, "token": token, "email": email})
+        return json_resp(401, {"ok": False, "message": "Invalid JB Technologies Administrator email or password."})
+
+    if path.startswith("/api/v1/admin/"):
+        if not require_admin(headers):
+            return json_resp(401, {"ok": False, "code": "ADMIN_AUTH_REQUIRED", "message": "Administrator sign-in required."})
+
+        if method == "GET" and path == "/api/v1/admin/overview":
+            with db_session() as db:
+                shops = []
+                for s in db.fetchall("SELECT * FROM shops ORDER BY id ASC"):
+                    s = resolve_shop_subscription_status(db, s)
+                    ord_cnt = db.fetchone("SELECT COUNT(*) as c FROM orders WHERE shop_id = ?", (s["id"],))["c"]  # type: ignore[index]
+                    sales_sum = db.fetchone("SELECT COALESCE(SUM(total_amount), 0) as v FROM orders WHERE shop_id = ?", (s["id"],))["v"]  # type: ignore[index]
+                    d = dict(s)
+                    d.pop("wa_access_token", None)
+                    d.pop("sms_api_key", None)
+                    d["orders_count"] = ord_cnt
+                    d["aggregate_sales"] = round(float(sales_sum), 3)
+                    shops.append(d)
+
+                plans = db.fetchall("SELECT * FROM plans ORDER BY monthly_omr ASC")
+                revenue = db.fetchall("SELECT currency, COUNT(*) as payments_count, SUM(amount) as total_revenue FROM subscription_payments GROUP BY currency")
+                notifs = db.fetchall("SELECT n.*, s.name as shop_name FROM notifications n JOIN shops s ON s.id = n.shop_id ORDER BY n.created_at DESC LIMIT 30")
+                tickets = db.fetchall("SELECT t.*, s.name as shop_name FROM support_tickets t JOIN shops s ON s.id = t.shop_id ORDER BY t.id DESC")
+                audits = db.fetchall("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 25")
+
+            return json_resp(200, {
+                "ok": True,
+                "db_engine": "Neon.tech PostgreSQL" if IS_POSTGRES else "Local SQLite",
+                "shops": shops,
+                "plans": plans,
+                "revenue": revenue,
+                "notifications": notifs,
+                "tickets": tickets,
+                "audit_logs": audits,
+            })
+
+        if method == "POST" and path == "/api/v1/admin/register-shop":
+            name = (body.get("name") or "").strip()
+            owner_name = (body.get("owner_name") or "Shop Owner").strip()
+            phone = (body.get("phone") or "").strip()
+            pin = (body.get("password") or "1234").strip()
+            currency = (body.get("currency") or "PHP").strip().upper()
+            plan_code = (body.get("plan_code") or "starter").strip().lower()
+            if not name or not phone:
+                return json_resp(422, {"ok": False, "message": "Shop name and phone are required."})
+
+            with db_session() as db:
+                shop = ensure_or_create_shop(db, phone, name, owner_name, currency, plan_code)
+                db.execute(
+                    """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                       VALUES (?, ?, ?, ?, 'owner', 1, ?)
+                       ON CONFLICT (shop_id, mobile) DO UPDATE SET password_hash = EXCLUDED.password_hash""",
+                    (shop["id"], owner_name, phone, hash_password(pin), utc_now_iso()),
+                )
+                db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_provisioned', ?, ?)", (shop["id"], f"{name} ({phone})", utc_now_iso()))
+            return json_resp(201, {"ok": True})
+
+        if method == "POST" and path == "/api/v1/admin/shop-action":
+            shop_id = int(body.get("shop_id", 0))
+            action = str(body.get("action") or "")
+            now = utc_now_iso()
+            with db_session() as db:
+                s = db.fetchone("SELECT * FROM shops WHERE id = ?", (shop_id,))
+                if not s:
+                    return json_resp(404, {"ok": False, "message": "Shop not found"})
+                if action == "suspend":
+                    db.execute("UPDATE shops SET is_active = 0 WHERE id = ?", (shop_id,))
+                elif action == "reactivate":
+                    db.execute("UPDATE shops SET is_active = 1 WHERE id = ?", (shop_id,))
+                elif action == "expire_readonly":
+                    past = (utc_now() - timedelta(days=10)).strftime("%Y-%m-%d")
+                    db.execute("UPDATE shops SET subscription_status = 'expired_readonly', expires_at = ?, grace_ends_at = ? WHERE id = ?", (past, past, shop_id))
+                elif action in ("renew_monthly", "renew_annual"):
+                    cycle = "annual" if action == "renew_annual" else "monthly"
+                    days = 365 if cycle == "annual" else 30
+                    new_exp = (utc_now() + timedelta(days=days)).strftime("%Y-%m-%d")
+                    new_grace = (utc_now() + timedelta(days=days + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
+                    plan = db.fetchone("SELECT * FROM plans WHERE code = ?", (s["plan_code"],)) or {"monthly_php": 699.0, "annual_php": 6990.0, "monthly_omr": 5.0, "annual_omr": 50.0}
+                    amt = (plan["annual_omr"] if cycle == "annual" else plan["monthly_omr"]) if s["currency"] == "OMR" else (plan["annual_php"] if cycle == "annual" else plan["monthly_php"])
+                    db.execute(
+                        "UPDATE shops SET subscription_status = 'active', billing_cycle = ?, expires_at = ?, grace_ends_at = ?, is_active = 1 WHERE id = ?",
+                        (cycle, new_exp, new_grace, shop_id),
+                    )
+                    db.execute(
+                        "INSERT INTO subscription_payments (shop_id, plan_code, billing_cycle, currency, amount, reference, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (shop_id, s["plan_code"], cycle, s["currency"], amt, f"SUB-{int(time.time())}", now),
+                    )
+                db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', ?, ?, ?)", (shop_id, f"shop.{action}", s["name"], now))
+            return json_resp(200, {"ok": True})
+
+        if method == "POST" and path == "/api/v1/admin/toggle-ticket-consent":
+            tid = int(body.get("ticket_id", 0))
+            with db_session() as db:
+                t = db.fetchone("SELECT * FROM support_tickets WHERE id = ?", (tid,))
+                if t:
+                    nv = 0 if t["owner_consent_granted"] else 1
+                    db.execute("UPDATE support_tickets SET owner_consent_granted = ? WHERE id = ?", (nv, tid))
+                    db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'shop_owner', 'support.consent_toggled', ?, ?)", (t["shop_id"], f"Ticket #{tid} consent={nv}", utc_now_iso()))
+            return json_resp(200, {"ok": True})
+
+        if method == "GET" and path.startswith("/api/v1/admin/tickets/") and path.endswith("/inspect"):
+            tid = int(path.split("/")[5])
+            with db_session() as db:
+                t = db.fetchone("SELECT * FROM support_tickets WHERE id = ?", (tid,))
+                if not t or not t["owner_consent_granted"]:
+                    db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.unauthorized_inspection_blocked', ?, ?)", (t["shop_id"] if t else None, f"Ticket #{tid}", utc_now_iso()))
+                    return json_resp(403, {"ok": False, "message": "Privacy Guard: Shop owner has not granted transaction inspection consent for this ticket."})
+                db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.authorized_support_inspection', ?, ?)", (t["shop_id"], f"Ticket #{tid}", utc_now_iso()))
+                orders = db.fetchall("SELECT order_number, invoice_number, customer_name, total_amount, balance_due, payment_status, stage, ordered_at FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 25", (t["shop_id"],))
+            return json_resp(200, {"ok": True, "orders": orders})
+
+        if method == "POST" and path == "/api/v1/admin/simulate-webhook-delivered":
+            nid = str(body.get("notification_id") or "")
+            with db_session() as db:
+                db.execute("UPDATE notifications SET status = 'delivered' WHERE id = ?", (nid,))
+            return json_resp(200, {"ok": True})
+
+    return json_resp(404, {"ok": False, "message": f"Route {path} not found"})
+
+
+ADMIN_PORTAL_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JB Technologies LLC — JB Laundry SaaS Admin Console</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #F1F5F9; color: #0F172A; min-height: 100vh; }
+  .shell { display: flex; min-height: 100vh; }
+  aside { width: 255px; background: #0F172A; color: #fff; padding: 20px; display: flex; flex-direction: column; justify-content: space-between; flex-shrink: 0; }
+  main { flex: 1; padding: 26px; overflow-y: auto; }
+  .nav-item { display: block; width: 100%; text-align: left; background: none; border: none; color: #CBD5E1; padding: 11px 14px; border-radius: 10px; font-weight: 600; font-size: 14px; cursor: pointer; margin-bottom: 4px; }
+  .nav-item.active, .nav-item:hover { background: #0284C7; color: #fff; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 14px; margin-bottom: 22px; }
+  .card { background: #fff; border: 1px solid #E2E8F0; border-radius: 14px; padding: 18px; margin-bottom: 18px; }
+  .kpi-lbl { font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748B; }
+  .kpi-num { font-size: 26px; font-weight: 800; margin-top: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; padding: 10px 8px; border-bottom: 2px solid #E2E8F0; color: #64748B; font-size: 12px; }
+  td { padding: 11px 8px; border-bottom: 1px solid #F1F5F9; }
+  .badge { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .bg-green { background: #DCFCE7; color: #166534; }
+  .bg-amber { background: #FEF3C7; color: #92400E; }
+  .bg-rose { background: #FFE4E6; color: #9F1239; }
+  .bg-blue { background: #E0F2FE; color: #075985; }
+  .btn { padding: 7px 12px; border-radius: 8px; border: 1px solid #CBD5E1; background: #fff; font-weight: 700; font-size: 12px; cursor: pointer; margin-right: 4px; }
+  .btn-primary { background: #0284C7; color: #fff; border-color: #0284C7; }
+  .btn-green { background: #16A34A; color: #fff; border-color: #16A34A; }
+  .btn-rose { background: #FFF1F2; color: #BE123C; border-color: #FECDD3; }
+  input, select { padding: 9px 12px; border: 1px solid #CBD5E1; border-radius: 8px; font-size: 13px; }
+  .login-wrap { min-height: 100vh; background: #0F172A; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .login-box { background: #fff; border-radius: 18px; max-width: 410px; width: 100%; padding: 28px; box-shadow: 0 20px 40px rgba(0,0,0,0.3); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+const TOKEN_KEY = 'jb_admin_bearer_token';
+let adminToken = localStorage.getItem(TOKEN_KEY) || '';
+let currentTab = 'overview';
+let lastData = null;
+let inspectedOrders = null;
+
+function authHeaders() {
+  return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + adminToken };
+}
+
+async function doAdminLogin(ev) {
+  ev.preventDefault();
+  const email = document.getElementById('adm-email').value;
+  const password = document.getElementById('adm-pass').value;
+  const res = await fetch('/api/v1/admin/login', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ email, password })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    document.getElementById('adm-err').textContent = data.message || 'Sign in failed';
+    return;
+  }
+  adminToken = data.token;
+  localStorage.setItem(TOKEN_KEY, adminToken);
+  renderRoot();
+  fetchOverview();
+}
+
+function adminLogout() {
+  adminToken = '';
+  localStorage.removeItem(TOKEN_KEY);
+  lastData = null;
+  renderRoot();
+}
+
+function setTab(t) {
+  currentTab = t;
+  renderRoot();
+}
+
+async function fetchOverview() {
+  if (!adminToken) { renderRoot(); return; }
+  try {
+    const res = await fetch('/api/v1/admin/overview', { headers: authHeaders() });
+    if (res.status === 401) { adminLogout(); return; }
+    lastData = await res.json();
+    renderRoot();
+  } catch (e) {}
+}
+
+async function shopAction(shopId, action) {
+  await fetch('/api/v1/admin/shop-action', {
+    method: 'POST', headers: authHeaders(),
+    body: JSON.stringify({ shop_id: shopId, action: action })
+  });
+  fetchOverview();
+}
+
+async function registerShop(ev) {
+  ev.preventDefault();
+  const payload = {
+    name: document.getElementById('ns-name').value,
+    owner_name: document.getElementById('ns-owner').value,
+    phone: document.getElementById('ns-phone').value,
+    password: document.getElementById('ns-pin').value,
+    currency: document.getElementById('ns-cur').value,
+    plan_code: document.getElementById('ns-plan').value
+  };
+  const res = await fetch('/api/v1/admin/register-shop', {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    alert('Shop onboarded! Give the shop owner Mobile: ' + payload.phone + ' and PIN/Password: ' + payload.password);
+    fetchOverview();
+  }
+}
+
+async function simulateDelivered(id) {
+  await fetch('/api/v1/admin/simulate-webhook-delivered', {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify({ notification_id: id })
+  });
+  fetchOverview();
+}
+
+async function toggleConsent(tid) {
+  inspectedOrders = null;
+  await fetch('/api/v1/admin/toggle-ticket-consent', {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify({ ticket_id: tid })
+  });
+  fetchOverview();
+}
+
+async function inspectTicket(tid) {
+  const res = await fetch('/api/v1/admin/tickets/' + tid + '/inspect', { headers: authHeaders() });
+  const data = await res.json();
+  if (!res.ok) { alert(data.message); fetchOverview(); return; }
+  inspectedOrders = data.orders;
+  fetchOverview();
+}
+
+function renderRoot() {
+  const root = document.getElementById('root');
+  if (!adminToken) {
+    root.innerHTML = `
+      <div class="login-wrap">
+        <form class="login-box" onsubmit="doAdminLogin(event)">
+          <div style="font-size:11px;font-weight:800;color:#0284C7;letter-spacing:1px">JB TECHNOLOGIES LLC</div>
+          <h2 style="margin:6px 0 4px">JB Laundry SaaS Admin</h2>
+          <p style="margin:0 0 18px;font-size:13px;color:#64748B">Sign in to manage laundry shops & subscriptions.</p>
+          <div id="adm-err" style="color:#BE123C;font-size:13px;font-weight:600;margin-bottom:10px"></div>
+          <div style="margin-bottom:12px">
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px">Admin Email</label>
+            <input id="adm-email" type="email" value="admin@jbtechnologies.com" style="width:100%" required>
+          </div>
+          <div style="margin-bottom:18px">
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px">Admin Password</label>
+            <input id="adm-pass" type="password" placeholder="Enter ADMIN_PASSWORD" style="width:100%" required>
+          </div>
+          <button class="btn btn-primary" type="submit" style="width:100%;padding:12px;font-size:14px">Sign In to Console</button>
+        </form>
+      </div>
+    `;
+    return;
+  }
+
+  const d = lastData;
+  let content = '<p>Loading cloud database...</p>';
+  if (d) {
+    const totalOrders = d.shops.reduce((s, x) => s + x.orders_count, 0);
+    const activeShops = d.shops.filter(x => x.is_active).length;
+
+    if (currentTab === 'overview') {
+      content = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+          <div>
+            <h1 style="margin:0 0 4px">Platform Overview & SaaS Subscriptions</h1>
+            <div style="font-size:13px;color:#64748B">Database Engine: <b>${d.db_engine}</b></div>
+          </div>
+        </div>
+        <div class="kpis">
+          <div class="card"><div class="kpi-lbl">Registered Shops</div><div class="kpi-num">${d.shops.length}</div></div>
+          <div class="card"><div class="kpi-lbl">Active Shops</div><div class="kpi-num" style="color:#16A34A">${activeShops}</div></div>
+          <div class="card"><div class="kpi-lbl">Cloud-Synced Orders</div><div class="kpi-num" style="color:#0284C7">${totalOrders}</div></div>
+          <div class="card"><div class="kpi-lbl">WhatsApp / SMS Logs</div><div class="kpi-num" style="color:#7C3AED">${d.notifications.length}</div></div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">Subscription Revenue by Currency</h3>
+          <table>
+            <thead><tr><th>Currency</th><th>Payments</th><th>Total Subscription Revenue</th></tr></thead>
+            <tbody>${d.revenue.map(r => `<tr><td><b>${r.currency}</b></td><td>${r.payments_count}</td><td><b>${Number(r.total_revenue).toFixed(r.currency==='OMR'?3:2)}</b></td></tr>`).join('')}</tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">Subscribed Laundry Businesses</h3>
+          <table>
+            <thead><tr><th>Shop & Owner</th><th>Login Mobile</th><th>Plan & Status</th><th>Expires (+7d Grace)</th><th>Orders</th><th>Subscription Control</th></tr></thead>
+            <tbody>
+              ${d.shops.map(s => `
+                <tr>
+                  <td><b>${s.name}</b><br><span style="font-size:11px;color:#64748B">${s.owner_name}</span></td>
+                  <td>${s.phone}</td>
+                  <td>
+                    <span class="badge ${s.subscription_status==='active'?'bg-green':(s.subscription_status==='expired_readonly'?'bg-amber':'bg-blue')}">${s.plan_code.toUpperCase()} · ${s.subscription_status.toUpperCase()}</span>
+                    ${!s.is_active ? '<span class="badge bg-rose">SUSPENDED</span>' : ''}
+                  </td>
+                  <td>${s.expires_at}</td>
+                  <td><b>${s.orders_count}</b> (${s.currency} ${s.aggregate_sales})</td>
+                  <td>
+                    <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_monthly')">+1 Mo</button>
+                    <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_annual')">+1 Yr</button>
+                    <button class="btn" onclick="shopAction(${s.id}, 'expire_readonly')">Expire (Read-Only)</button>
+                    <button class="btn btn-rose" onclick="shopAction(${s.id}, '${s.is_active ? 'suspend' : 'reactivate'}')">${s.is_active ? 'Suspend' : 'Reactivate'}</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else if (currentTab === 'shops') {
+      content = `
+        <h1 style="margin:0 0 16px">Onboard New Customer Shop & Manage Packages</h1>
+        <div class="card">
+          <h3 style="margin-top:0">Register & Activate New Laundry Business</h3>
+          <form onsubmit="registerShop(event)" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
+            <input id="ns-name" placeholder="Shop Name (e.g. JB CleanWash)" required>
+            <input id="ns-owner" placeholder="Owner Full Name" required>
+            <input id="ns-phone" placeholder="Login Mobile (+639... / +968...)" required>
+            <input id="ns-pin" placeholder="Initial Password / PIN" value="1234" required>
+            <select id="ns-cur"><option value="PHP">PHP (₱)</option><option value="OMR">OMR (3 dec)</option><option value="USD">USD ($)</option><option value="AED">AED</option><option value="SAR">SAR</option></select>
+            <select id="ns-plan"><option value="starter">Starter Plan</option><option value="standard">Standard Plan</option></select>
+            <button class="btn btn-primary" type="submit" style="padding:10px">＋ Create Shop Account</button>
+          </form>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">Subscription Packages</h3>
+          <table>
+            <thead><tr><th>Package</th><th>Monthly (OMR / PHP)</th><th>Annual (OMR / PHP)</th><th>Max Staff</th><th>WhatsApp / SMS Quota</th></tr></thead>
+            <tbody>
+              ${d.plans.map(p => `<tr><td><b>${p.name}</b></td><td>OMR ${p.monthly_omr.toFixed(3)} / ₱${p.monthly_php.toFixed(2)}</td><td>OMR ${p.annual_omr.toFixed(3)} / ₱${p.annual_php.toFixed(2)}</td><td>${p.max_employees}</td><td>${p.whatsapp_quota} WA / ${p.sms_quota} SMS</td></tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else if (currentTab === 'messaging') {
+      content = `
+        <h1 style="margin:0 0 8px">WhatsApp Cloud API & Delivery Webhooks</h1>
+        <p style="margin:0 0 18px;color:#64748B;font-size:13px">Webhook URL for Meta App Dashboard: <code>${location.origin}/api/v1/webhooks/whatsapp</code></p>
+        <div class="card">
+          <table>
+            <thead><tr><th>Time</th><th>Shop</th><th>Order</th><th>Event</th><th>Recipient</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>
+              ${d.notifications.length === 0 ? '<tr><td colspan="7">No notifications dispatched yet.</td></tr>' :
+                d.notifications.map(n => `
+                  <tr>
+                    <td>${n.created_at.slice(11,19)}</td>
+                    <td>${n.shop_name}</td>
+                    <td><b>${n.order_number}</b></td>
+                    <td>${n.event_type}</td>
+                    <td>${n.mobile}</td>
+                    <td><span class="badge ${n.status==='delivered'?'bg-green':'bg-blue'}">${n.status.toUpperCase()}</span></td>
+                    <td>${n.status === 'submitted' ? `<button class="btn btn-green" onclick="simulateDelivered('${n.id}')">✓ Mark Delivered</button>` : 'Confirmed'}</td>
+                  </tr>
+                `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else if (currentTab === 'support') {
+      content = `
+        <h1 style="margin:0 0 8px">Privacy-Guarded Support & Audit Trail</h1>
+        <div class="card">
+          <h3 style="margin-top:0">Support Requests</h3>
+          <table>
+            <thead><tr><th>ID</th><th>Shop</th><th>Subject</th><th>Owner Consent</th><th>Action</th></tr></thead>
+            <tbody>
+              ${d.tickets.map(t => `
+                <tr>
+                  <td>#${t.id}</td>
+                  <td><b>${t.shop_name}</b></td>
+                  <td>[${t.category.toUpperCase()}] ${t.subject}</td>
+                  <td><span class="badge ${t.owner_consent_granted ? 'bg-green' : 'bg-rose'}">${t.owner_consent_granted ? 'GRANTED' : 'LOCKED'}</span></td>
+                  <td>
+                    <button class="btn" onclick="toggleConsent(${t.id})">Toggle Consent</button>
+                    <button class="btn btn-primary" onclick="inspectTicket(${t.id})">Inspect Orders</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+        ${inspectedOrders ? `
+          <div class="card" style="border:2px solid #F59E0B;background:#FFFBEB">
+            <h3 style="margin-top:0">Audited Support Inspection (${inspectedOrders.length} orders)</h3>
+            <table>
+              <thead><tr><th>Order No</th><th>Invoice</th><th>Customer</th><th>Stage</th><th>Total</th><th>Balance</th><th>Status</th></tr></thead>
+              <tbody>${inspectedOrders.map(o => `<tr><td><b>${o.order_number}</b></td><td>${o.invoice_number}</td><td>${o.customer_name}</td><td>${o.stage.toUpperCase()}</td><td>${o.total_amount}</td><td>${o.balance_due}</td><td>${o.payment_status.toUpperCase()}</td></tr>`).join('')}</tbody>
+            </table>
+          </div>
+        ` : ''}
+        <div class="card">
+          <h3 style="margin-top:0">Security Audit Trail</h3>
+          <table>
+            <thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Details</th></tr></thead>
+            <tbody>${d.audit_logs.map(a => `<tr><td>${a.created_at}</td><td>${a.actor}</td><td><b>${a.action}</b></td><td>${a.details || ''}</td></tr>`).join('')}</tbody>
+          </table>
+        </div>
+      `;
+    }
+  }
+
+  root.innerHTML = `
+    <div class="shell">
+      <aside>
+        <div>
+          <div style="font-size:11px;font-weight:800;color:#38BDF8;letter-spacing:1px">JB TECHNOLOGIES LLC</div>
+          <div style="font-size:20px;font-weight:800;margin-top:4px">JB Laundry SaaS</div>
+          <div style="font-size:12px;color:#94A3B8;margin-bottom:22px">Cloud Administration</div>
+          <button class="nav-item ${currentTab==='overview'?'active':''}" onclick="setTab('overview')">Overview & Subscriptions</button>
+          <button class="nav-item ${currentTab==='shops'?'active':''}" onclick="setTab('shops')">Onboard Shops & Plans</button>
+          <button class="nav-item ${currentTab==='messaging'?'active':''}" onclick="setTab('messaging')">WhatsApp & Webhooks</button>
+          <button class="nav-item ${currentTab==='support'?'active':''}" onclick="setTab('support')">Privacy Support & Audit</button>
+          <hr style="border:none;border-top:1px solid #1E293B;margin:16px 0">
+          <a href="/download-apk" style="display:block;color:#4ADE80;text-decoration:none;font-size:13px;font-weight:700;padding:8px 0">⬇ Download JBLaundry.apk</a>
+        </div>
+        <div>
+          <button class="btn btn-rose" style="width:100%" onclick="adminLogout()">Sign Out</button>
+        </div>
+      </aside>
+      <main>${content}</main>
+    </div>
+  `;
+}
+
+renderRoot();
+if (adminToken) fetchOverview();
+setInterval(() => { if (adminToken) fetchOverview(); }, 5000);
+</script>
+</body>
+</html>
+"""
+
+
+def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+    """Gunicorn WSGI entrypoint for Render.com deployment."""
+    method = environ.get("REQUEST_METHOD", "GET").upper()
+    path = environ.get("PATH_INFO", "/")
+    qs = parse_qs(environ.get("QUERY_STRING", ""))
+
+    headers: dict[str, str] = {}
+    for k, v in environ.items():
+        if k.startswith("HTTP_"):
+            hname = k[5:].replace("_", "-").title()
+            headers[hname] = str(v)
+    if "CONTENT_TYPE" in environ:
+        headers["Content-Type"] = str(environ["CONTENT_TYPE"])
+
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or "0")
+    except ValueError:
+        length = 0
+    body_bytes = environ["wsgi.input"].read(length) if length > 0 and "wsgi.input" in environ else b""
+
+    status_code, resp_headers, resp_body = handle_http_request(method, path, qs, headers, body_bytes)
+    reason = {200: "OK", 201: "Created", 401: "Unauthorized", 402: "Payment Required", 403: "Forbidden", 404: "Not Found", 422: "Unprocessable Entity"}.get(status_code, "OK")
+    start_response(f"{status_code} {reason}", resp_headers)
+    return [resp_body]
+
+
+# Auto-initialize schema when Gunicorn imports this module on Render
+init_db()
+
+
+class LocalHttpHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        print(f"[{utc_now_iso()}] {self.address_string()} - {fmt % args}", flush=True)
+
+    def _dispatch(self) -> None:
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        headers = {k: v for k, v in self.headers.items()}
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body_bytes = self.rfile.read(length) if length > 0 else b""
+        status, resp_headers, resp_body = handle_http_request(self.command, parsed.path, qs, headers, body_bytes)
+        self.send_response(status)
+        for hk, hv in resp_headers:
+            self.send_header(hk, hv)
+        self.end_headers()
+        self.wfile.write(resp_body)
+
+    def do_GET(self) -> None:
+        self._dispatch()
+
+    def do_POST(self) -> None:
+        self._dispatch()
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch()
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), LocalHttpHandler)
+    engine_label = "Neon.tech PostgreSQL" if IS_POSTGRES else "Local SQLite"
+    print(f"JB Laundry SaaS Cloud Server ({engine_label}) listening on http://0.0.0.0:{port}", flush=True)
+    server.serve_forever()

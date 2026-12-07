@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: jb-laundry-cloud
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --chdir local_cloud_server server:wsgi_app --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 60
+    healthCheckPath: /up
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_EMAIL
+        value: admin@jbtechnologies.com
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: APP_SECRET_KEY
+        generateValue: true
+      - key: SUBSCRIPTION_FREE_TRIAL_DAYS
+        value: "14"
+      - key: SUBSCRIPTION_GRACE_PERIOD_DAYS
+        value: "7"

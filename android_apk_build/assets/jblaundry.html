@@ -1,0 +1,1721 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>JB Laundry</title>
+<style>
+  :root {
+    --primary: #0284C7;
+    --primary-dark: #0369A1;
+    --green: #16A34A;
+    --amber: #D97706;
+    --rose: #E11D48;
+    --purple: #7C3AED;
+    --cyan: #0891B2;
+    --slate-50: #F8FAFC;
+    --slate-100: #F1F5F9;
+    --slate-200: #E2E8F0;
+    --slate-500: #64748B;
+    --slate-700: #334155;
+    --slate-900: #0F172A;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    background: var(--slate-50);
+    color: var(--slate-900);
+    padding-bottom: 76px;
+  }
+  button, input, select, textarea { font-family: inherit; font-size: 15px; }
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    background: var(--primary-dark); color: #fff;
+    padding: 12px 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+  }
+  .topbar-title { font-weight: 800; font-size: 17px; line-height: 1.2; }
+  .topbar-sub { font-size: 11px; opacity: 0.85; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    border: none; cursor: pointer;
+  }
+  .pill-sync-ok { background: #DCFCE7; color: #166534; }
+  .pill-sync-q { background: #FEF3C7; color: #92400E; }
+  .pill-lang { background: rgba(255,255,255,0.18); color: #fff; }
+  .readonly-banner {
+    background: #FFF1F2; color: #9F1239; border-bottom: 1px solid #FECDD3;
+    padding: 10px 16px; font-size: 13px; font-weight: 700;
+  }
+  .container { max-width: 1080px; margin: 0 auto; padding: 14px; }
+  .card {
+    background: #fff; border: 1px solid var(--slate-200);
+    border-radius: 16px; padding: 16px; margin-bottom: 12px;
+  }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    min-height: 52px; padding: 10px 18px; border-radius: 14px;
+    border: none; font-weight: 800; font-size: 15px; cursor: pointer; width: 100%;
+  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-green { background: var(--green); color: #fff; }
+  .btn-primary { background: var(--primary); color: #fff; }
+  .btn-outline { background: #fff; color: var(--slate-900); border: 1.5px solid var(--slate-200); }
+  .btn-rose { background: #FFF1F2; color: var(--rose); border: 1px solid #FECDD3; }
+  .btn-sm { min-height: 40px; padding: 6px 12px; font-size: 13px; width: auto; border-radius: 10px; }
+  .hero-cta { min-height: 68px; font-size: 19px; letter-spacing: 0.4px; margin-bottom: 14px; box-shadow: 0 4px 14px rgba(22,163,74,0.28); }
+  .grid-kpi { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 16px; }
+  @media (min-width: 720px) { .grid-kpi { grid-template-columns: repeat(4, 1fr); } }
+  .kpi-card { background: #fff; border: 1px solid var(--slate-200); border-radius: 14px; padding: 12px 14px; }
+  .kpi-label { font-size: 12px; font-weight: 600; color: var(--slate-500); }
+  .kpi-val { font-size: 21px; font-weight: 800; margin-top: 4px; }
+  .grid-actions { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  @media (min-width: 720px) { .grid-actions { grid-template-columns: repeat(3, 1fr); } }
+  .action-tile {
+    background: #fff; border: 1.5px solid var(--slate-200); border-radius: 16px;
+    padding: 18px 12px; text-align: center; font-weight: 800; font-size: 15px; cursor: pointer;
+  }
+  .action-tile:active { background: var(--slate-100); transform: scale(0.99); }
+  .action-icon { font-size: 28px; margin-bottom: 6px; display: block; }
+  .pos-layout { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  @media (min-width: 820px) { .pos-layout { grid-template-columns: 1.2fr 1fr; align-items: start; } }
+  .garment-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  @media (min-width: 560px) { .garment-grid { grid-template-columns: repeat(3, 1fr); } }
+  .garment-btn {
+    background: #fff; border: 1.5px solid var(--slate-200); border-radius: 14px;
+    padding: 12px; text-align: start; cursor: pointer; position: relative; min-height: 94px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .garment-btn.active { background: #E0F2FE; border-color: var(--primary); border-width: 2px; }
+  .garment-badge {
+    position: absolute; top: 8px; inset-inline-end: 8px;
+    background: var(--primary); color: #fff; font-size: 11px; font-weight: 800;
+    padding: 2px 8px; border-radius: 999px;
+  }
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 12px; font-weight: 700; color: var(--slate-700); margin-bottom: 4px; }
+  .input {
+    width: 100%; min-height: 46px; padding: 10px 12px;
+    border: 1.5px solid var(--slate-200); border-radius: 11px; background: #fff;
+  }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .chip {
+    padding: 8px 13px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    border: 1.5px solid var(--slate-200); background: #fff; cursor: pointer;
+  }
+  .chip.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .stage-badge {
+    padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 800; color: #fff;
+  }
+  .bottom-nav {
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
+    background: #fff; border-top: 1px solid var(--slate-200);
+    display: flex; justify-content: space-around; padding: 6px 4px;
+  }
+  .nav-btn {
+    background: none; border: none; color: var(--slate-500);
+    font-size: 11px; font-weight: 700; padding: 6px 8px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 2px;
+  }
+  .nav-btn.active { color: var(--primary); }
+  .nav-ico { font-size: 19px; }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(15,23,42,0.58); z-index: 90;
+    display: flex; align-items: center; justify-content: center; padding: 14px;
+  }
+  .modal {
+    background: #fff; border-radius: 18px; width: 100%; max-width: 440px;
+    max-height: 90vh; overflow-y: auto; padding: 18px;
+  }
+  .receipt-paper {
+    font-family: "Courier New", Courier, monospace;
+    background: #fff; border: 1px dashed #94A3B8; padding: 14px;
+    margin: 10px 0; color: #000; font-size: 12px;
+  }
+  .receipt-paper.w58 { max-width: 270px; margin-inline: auto; }
+  .receipt-paper.w80 { max-width: 360px; margin-inline: auto; }
+  .qty-btn {
+    width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--slate-200);
+    background: var(--slate-100); font-weight: 800; font-size: 18px; cursor: pointer;
+  }
+  @media print {
+    body * { visibility: hidden !important; }
+    #printable-receipt, #printable-receipt * { visibility: visible !important; }
+    #printable-receipt {
+      position: fixed; left: 0; top: 0; width: 100%; border: none; margin: 0; padding: 4px;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script>
+(function() {
+  const STORE_KEY = "jb_laundry_v1_state";
+  const JB_BUILD_CONFIG = {
+    productionSaasMode: /*__PROD_MODE__*/ false /*__END_PROD_MODE__*/,
+    lockedCloudApiUrl: /*__CLOUD_URL__*/ "http://192.168.100.81:8080/api/v1" /*__END_CLOUD_URL__*/
+  };
+
+  const I18N = {
+    en: {
+      brand: "JB Laundry",
+      tagline: "Simple Billing. Smart Tracking. Better Business.",
+      signIn: "Sign In",
+      registerShop: "Register New Shop",
+      dashboard: "Dashboard",
+      newBilling: "New Billing",
+      orders: "Orders",
+      customers: "Customers",
+      reports: "Reports",
+      settings: "Settings",
+      todayOrders: "Today's Orders",
+      todaySales: "Today's Sales",
+      pending: "Pending",
+      processing: "Processing",
+      ready: "Ready for Collection",
+      delivered: "Delivered",
+      outstanding: "Outstanding Balance",
+      walkIn: "Walk-in Customer",
+      saveAndPrint: "Save Order & Print Receipt",
+      payFull: "Full Paid",
+      payPartial: "Partial",
+      payLater: "Pay Later",
+      synced: "Cloud Synced",
+      offlineQ: "Offline Queue",
+      readOnlyMsg: "Subscription Expired — Read-Only Mode active. Historical invoices and CSV export remain open. Renew in Settings to create new bills."
+    },
+    ar: {
+      brand: "جي بي للمغاسل",
+      tagline: "فوترة سهلة. تتبع ذكي. عمل أفضل.",
+      signIn: "تسجيل الدخول",
+      registerShop: "تسجيل مغسلة جديدة",
+      dashboard: "الرئيسية",
+      newBilling: "فاتورة جديدة",
+      orders: "الطلبات",
+      customers: "العملاء",
+      reports: "التقارير",
+      settings: "الإعدادات",
+      todayOrders: "طلبات اليوم",
+      todaySales: "مبيعات اليوم",
+      pending: "قيد الانتظار",
+      processing: "قيد المعالجة",
+      ready: "جاهز للاستلام",
+      delivered: "تم التسليم",
+      outstanding: "مدفوعات مستحقة",
+      walkIn: "عميل مباشر",
+      saveAndPrint: "حفظ الطلب وطباعة الإيصال",
+      payFull: "دفع كامل",
+      payPartial: "دفع جزئي",
+      payLater: "الدفع لاحقاً",
+      synced: "متصل بالسحابة",
+      offlineQ: "بانتظار المزامنة",
+      readOnlyMsg: "انتهى الاشتراك — وضع القراءة فقط مفعل. الفواتير السابقة وتصدير CSV متاحة. جدد الاشتراك لإنشاء طلبات جديدة."
+    }
+  };
+
+  const DEFAULT_STAGES = [
+    { code: "received",   en: "Received",             ar: "تم الاستلام",   color: "#2563EB", notif: "order_received" },
+    { code: "processing", en: "Processing",           ar: "قيد المعالجة",  color: "#7C3AED", notif: null },
+    { code: "washing",    en: "Washing",              ar: "قيد الغسيل",    color: "#0891B2", notif: null },
+    { code: "ironing",    en: "Ironing",              ar: "قيد الكي",      color: "#D97706", notif: null },
+    { code: "ready",      en: "Ready for Collection", ar: "جاهز للاستلام", color: "#16A34A", notif: "order_ready" },
+    { code: "delivered",  en: "Delivered",            ar: "تم التسليم",    color: "#475569", notif: null }
+  ];
+
+  const DEFAULT_CATALOG = [
+    { id: 1, en: "Regular Load (Kg)", ar: "ملابس عادية (كجم)", svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_kg", rate: 25.00 },
+    { id: 2, en: "Shirt",             ar: "قميص",             svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_piece", rate: 35.00 },
+    { id: 3, en: "Trousers",          ar: "بنطلون",           svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_piece", rate: 40.00 },
+    { id: 4, en: "Abaya",             ar: "عباية",            svcEn: "Washing",           svcAr: "غسيل فقط", unit: "per_piece", rate: 90.00 },
+    { id: 5, en: "Kandura",           ar: "كندورة",           svcEn: "Washing & Ironing", svcAr: "غسيل وكي", unit: "per_piece", rate: 85.00 },
+    { id: 6, en: "Blanket",           ar: "بطانية",           svcEn: "Washing",           svcAr: "غسيل فقط", unit: "per_piece", rate: 180.00 },
+    { id: 7, en: "Bedsheet",          ar: "ملاءة سرير",       svcEn: "Washing",           svcAr: "غسيل فقط", unit: "per_piece", rate: 100.00 },
+    { id: 8, en: "Suit (2-Pc)",       ar: "بدلة رسمية",       svcEn: "Dry Cleaning",      svcAr: "تنظيف جاف", unit: "per_piece", rate: 350.00 }
+  ];
+
+  function createInitialState() {
+    return {
+      locale: "en",
+      currentUser: null,
+      shop: {
+        name: "JB Laundry Express",
+        prefix: "JB",
+        nextSeq: 1001,
+        phone: "+639171234567",
+        address: "Main Street, Neighborhood Shop #1",
+        vatReg: "VAT-2026-998877",
+        currency: "PHP",
+        decimals: 2,
+        vatEnabled: true,
+        vatRate: 12.0,
+        paperWidth: 58,
+        apiBaseUrl: (window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0)
+          ? (window.location.origin + "/api/v1")
+          : JB_BUILD_CONFIG.lockedCloudApiUrl,
+        authToken: "",
+        expiresAt: "",
+        graceEndsAt: "",
+        subscriptionPlan: "Standard",
+        subscriptionCycle: "Monthly",
+        subscriptionStatus: "active", // 'active' | 'trialing' | 'expired_readonly'
+        whatsappEnabled: true,
+        smsFallbackEnabled: true
+      },
+      employees: [
+        { id: 1, name: "Shop Owner", mobile: "09170000001", pin: "1234", role: "owner", active: true },
+        { id: 2, name: "Store Manager", mobile: "09170000002", pin: "1234", role: "manager", active: true },
+        { id: 3, name: "Front Cashier", mobile: "09170000003", pin: "1234", role: "cashier", active: true },
+        { id: 4, name: "Laundry Staff", mobile: "09170000004", pin: "1234", role: "staff", active: true }
+      ],
+      stages: DEFAULT_STAGES,
+      catalog: DEFAULT_CATALOG,
+      customers: [
+        { id: "cust-1", name: "Maria Clara", mobile: "+639181234567", altMobile: "", address: "Unit 4B Maple Residences", waOptIn: true, registeredAt: new Date().toISOString() }
+      ],
+      orders: [],
+      payments: [],
+      notifications: [],
+      syncQueue: []
+    };
+  }
+
+  function loadPersistedState() {
+    try {
+      let raw = "";
+      if (window.JBAndroid && window.JBAndroid.loadState) {
+        raw = window.JBAndroid.loadState(STORE_KEY) || "";
+      }
+      if (!raw) {
+        raw = localStorage.getItem(STORE_KEY) || "";
+      }
+      if (raw) {
+        return Object.assign(createInitialState(), JSON.parse(raw));
+      }
+    } catch (e) {}
+    return createInitialState();
+  }
+
+  let state = loadPersistedState();
+
+  // Transient UI state
+  let ui = {
+    tab: "dashboard",
+    authMode: "login",
+    cart: [],
+    selectedCustomerId: "",
+    walkInName: "",
+    walkInMobile: "",
+    discountType: "fixed",
+    discountVal: 0,
+    paymentMode: "full",
+    partialPaid: 0,
+    paymentMethod: "cash",
+    readyDays: 1,
+    notes: "",
+    orderSearch: "",
+    stageFilter: "",
+    customerSearch: "",
+    activeReceiptOrder: null,
+    activePaymentOrder: null,
+    activeHistoryCustomer: null
+  };
+
+  window.__handleAndroidBack = function() {
+    if (ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
+      ui.activeReceiptOrder = null;
+      ui.activePaymentOrder = null;
+      ui.activeHistoryCustomer = null;
+      render();
+      return true;
+    }
+    if (state.currentUser && ui.tab !== "dashboard") {
+      ui.tab = "dashboard";
+      render();
+      return true;
+    }
+    return false;
+  };
+
+  function persist() {
+    const json = JSON.stringify(state);
+    try { localStorage.setItem(STORE_KEY, json); } catch (e) {}
+    try {
+      if (window.JBAndroid && window.JBAndroid.saveState) {
+        window.JBAndroid.saveState(STORE_KEY, json);
+      }
+    } catch (e) {}
+  }
+
+  function toast(msg) {
+    if (window.JBAndroid && window.JBAndroid.showToast) {
+      window.JBAndroid.showToast(msg);
+    }
+  }
+
+  function t(key) {
+    return (I18N[state.locale] && I18N[state.locale][key]) || I18N.en[key] || key;
+  }
+
+  function fmtMoney(amount) {
+    const dec = state.shop.currency === "OMR" ? 3 : (state.shop.decimals || 2);
+    const sym = state.shop.currency === "PHP" ? "₱" : (state.shop.currency === "USD" ? "$" : state.shop.currency);
+    return sym + " " + Number(amount || 0).toFixed(dec);
+  }
+
+  function roundDec(val) {
+    const dec = state.shop.currency === "OMR" ? 3 : 2;
+    const f = Math.pow(10, dec);
+    return Math.round((Number(val) || 0) * f) / f;
+  }
+
+  function canRole(action) {
+    const role = state.currentUser ? state.currentUser.role : "";
+    if (role === "owner") return true;
+    if (action === "billing") return role === "manager" || role === "cashier";
+    if (action === "customers") return role === "manager" || role === "cashier";
+    if (action === "payments") return role === "manager" || role === "cashier";
+    if (action === "reports") return role === "manager";
+    if (action === "settings_admin") return false;
+    return true;
+  }
+
+  function isReadOnly() {
+    if (state.shop.subscriptionStatus === "expired_readonly") return true;
+    if (state.shop.graceEndsAt) {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      if (todayIso > state.shop.graceEndsAt) return true;
+    }
+    return false;
+  }
+
+  function computeCartTotals() {
+    let subtotal = 0;
+    let garments = 0;
+    let weightKg = 0;
+    const lines = ui.cart.map(item => {
+      const lt = roundDec(item.qty * item.rate);
+      subtotal = roundDec(subtotal + lt);
+      if (item.unit === "per_kg") {
+        weightKg = Math.round((weightKg + item.qty) * 1000) / 1000;
+        garments += 1;
+      } else {
+        garments += Math.round(item.qty);
+      }
+      return Object.assign({}, item, { lineTotal: lt });
+    });
+
+    const dVal = Math.max(0, Number(ui.discountVal) || 0);
+    const discountAmount = ui.discountType === "percentage"
+      ? roundDec(subtotal * Math.min(100, dVal) / 100)
+      : Math.min(subtotal, roundDec(dVal));
+
+    const taxable = Math.max(0, roundDec(subtotal - discountAmount));
+    const vatAmount = state.shop.vatEnabled ? roundDec(taxable * (Number(state.shop.vatRate) || 0) / 100) : 0;
+    const total = roundDec(taxable + vatAmount);
+
+    let paid = 0;
+    if (ui.paymentMode === "full") paid = total;
+    else if (ui.paymentMode === "partial") paid = Math.min(total, Math.max(0, roundDec(ui.partialPaid)));
+
+    const balance = Math.max(0, roundDec(total - paid));
+    const paymentStatus = (total <= 0 || balance <= 0.0001) ? "paid" : (paid > 0 ? "partial" : "unpaid");
+
+    return { lines, garments, weightKg, subtotal, discountAmount, vatAmount, total, paid, balance, paymentStatus };
+  }
+
+  function buildWhatsAppTemplate(eventType, order) {
+    if (eventType === "order_received") {
+      return "Dear Customer,\n\nYour laundry order has been received successfully.\n\nOrder No: " + order.orderNumber +
+        "\nTotal: " + fmtMoney(order.totalAmount) + "\nThank you for choosing " + state.shop.name + ".";
+    }
+    if (eventType === "order_ready") {
+      return "Dear Customer,\n\nYour laundry order " + order.orderNumber + " is ready for collection at " + state.shop.name + ".\n\nThank you.";
+    }
+    return "Dear Customer,\n\nThis is a reminder regarding your pending laundry payment (" + fmtMoney(order.balanceDue) + ").\n\nOrder No: " +
+      order.orderNumber + "\n\nPlease contact " + state.shop.name + " for details.";
+  }
+
+  function recordNotification(order, eventType, manual) {
+    if (!order.customerMobile) return;
+    const msg = buildWhatsAppTemplate(eventType, order);
+    const channel = state.shop.whatsappEnabled ? "whatsapp" : (state.shop.smsFallbackEnabled ? "sms" : null);
+    if (!channel) return;
+    const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
+    state.notifications.unshift({
+      id: "notif-" + Date.now() + "-" + Math.floor(Math.random() * 999),
+      orderNumber: order.orderNumber,
+      mobile: order.customerMobile,
+      channel: channel,
+      eventType: eventType,
+      message: msg,
+      // Module 06 requirement: distinguish 'submitted' vs 'delivered'
+      status: online ? "submitted" : "queued_offline",
+      manual: !!manual,
+      createdAt: new Date().toISOString()
+    });
+  }
+
+  let cloudConnected = false;
+  let syncInFlight = false;
+
+  function enqueueSync(entityType, entityId, action, payload) {
+    state.syncQueue.push({
+      operation_uuid: "op-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+      entity_type: entityType,
+      entity_client_uuid: entityId,
+      action: action,
+      client_timestamp: new Date().toISOString(),
+      payload: payload
+    });
+    tryCloudSync(false);
+  }
+
+  async function tryCloudSync(manualTrigger) {
+    const base = (state.shop.apiBaseUrl || "").trim().replace(/\/$/, "");
+    if (!base || syncInFlight) return;
+    const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
+    if (!online) {
+      cloudConnected = false;
+      if (manualTrigger) toast("Offline — queued locally (" + state.syncQueue.length + " pending).");
+      return;
+    }
+
+    syncInFlight = true;
+    let changed = false;
+    try {
+      // 1. Push any queued local offline/online operations
+      if (state.syncQueue.length > 0) {
+        const pushHeaders = {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "X-Shop-Phone": state.shop.phone || "+639171234567"
+        };
+        if (state.shop.authToken) pushHeaders["Authorization"] = "Bearer " + state.shop.authToken;
+
+        const pushRes = await fetch(base + "/sync/push", {
+          method: "POST",
+          headers: pushHeaders,
+          body: JSON.stringify({
+            device_id: "android-apk-pos",
+            shop_phone: state.shop.phone || "+639171234567",
+            shop_name: state.shop.name,
+            currency: state.shop.currency,
+            operations: state.syncQueue
+          })
+        });
+
+        if (pushRes.status === 402) {
+          if (state.shop.subscriptionStatus !== "expired_readonly") {
+            state.shop.subscriptionStatus = "expired_readonly";
+            changed = true;
+          }
+          if (manualTrigger) toast("Subscription Expired — Cloud Server enforced Read-Only Mode.");
+        } else if (pushRes.status === 403) {
+          if (manualTrigger) toast("Shop account suspended by JB Technologies Admin.");
+        } else if (pushRes.ok) {
+          state.syncQueue = [];
+          changed = true;
+          if (manualTrigger) toast("Synced with JB Laundry Cloud!");
+        }
+      }
+
+      // 2. Pull latest multi-device orders, customers, notifications & subscription state
+      const pullHeaders = {
+        "Accept": "application/json",
+        "X-Shop-Phone": state.shop.phone || "+639171234567"
+      };
+      if (state.shop.authToken) pullHeaders["Authorization"] = "Bearer " + state.shop.authToken;
+
+      const pullRes = await fetch(base + "/sync/pull?shop_phone=" + encodeURIComponent(state.shop.phone || "+639171234567"), {
+        headers: pullHeaders
+      });
+
+      if (pullRes.ok) {
+        const pull = await pullRes.json();
+        if (!cloudConnected) { cloudConnected = true; changed = true; }
+
+        if (pull.shop) {
+          if (pull.shop.expiresAt && pull.shop.expiresAt !== state.shop.expiresAt) {
+            state.shop.expiresAt = pull.shop.expiresAt;
+            changed = true;
+          }
+          if (pull.shop.graceEndsAt && pull.shop.graceEndsAt !== state.shop.graceEndsAt) {
+            state.shop.graceEndsAt = pull.shop.graceEndsAt;
+            changed = true;
+          }
+          if (pull.shop.subscriptionStatus && pull.shop.subscriptionStatus !== state.shop.subscriptionStatus) {
+            state.shop.subscriptionStatus = pull.shop.subscriptionStatus;
+            changed = true;
+          }
+          if (pull.shop.subscriptionPlan && pull.shop.subscriptionPlan !== state.shop.subscriptionPlan) {
+            state.shop.subscriptionPlan = pull.shop.subscriptionPlan;
+            changed = true;
+          }
+          if (pull.shop.nextSeq && pull.shop.nextSeq > state.shop.nextSeq) {
+            state.shop.nextSeq = pull.shop.nextSeq;
+            changed = true;
+          }
+        }
+
+        if (state.syncQueue.length === 0 && Array.isArray(pull.orders)) {
+          const prevSig = JSON.stringify(state.orders.map(o => [o.id, o.stage, o.amountPaid, o.paymentStatus]));
+          const nextSig = JSON.stringify(pull.orders.map(o => [o.id, o.stage, o.amountPaid, o.paymentStatus]));
+          if (prevSig !== nextSig) {
+            state.orders = pull.orders;
+            changed = true;
+          }
+        }
+
+        if (state.syncQueue.length === 0 && Array.isArray(pull.customers) && pull.customers.length > 0) {
+          const existingIds = new Set(state.customers.map(c => c.id));
+          pull.customers.forEach(rc => {
+            if (!existingIds.has(rc.id)) {
+              state.customers.unshift({
+                id: rc.id,
+                name: rc.name,
+                mobile: rc.mobile,
+                address: rc.address || "",
+                waOptIn: !!rc.wa_opt_in,
+                registeredAt: rc.registered_at
+              });
+              changed = true;
+            }
+          });
+        }
+
+        if (Array.isArray(pull.notifications) && pull.notifications.length > 0) {
+          const prevNotifSig = JSON.stringify(state.notifications.map(n => [n.id, n.status]));
+          const mappedNotifs = pull.notifications.map(n => ({
+            id: n.id,
+            orderNumber: n.order_number,
+            mobile: n.mobile,
+            channel: n.channel,
+            eventType: n.event_type,
+            message: n.message,
+            status: n.status,
+            createdAt: n.created_at
+          }));
+          const nextNotifSig = JSON.stringify(mappedNotifs.map(n => [n.id, n.status]));
+          if (prevNotifSig !== nextNotifSig) {
+            state.notifications = mappedNotifs;
+            changed = true;
+          }
+        }
+        if (manualTrigger && state.syncQueue.length === 0) {
+          toast("Online · Cloud Synced (" + state.orders.length + " orders)");
+        }
+      } else {
+        if (cloudConnected) { cloudConnected = false; changed = true; }
+      }
+    } catch (e) {
+      if (cloudConnected) { cloudConnected = false; changed = true; }
+      if (manualTrigger) toast("Cloud server unreachable — working offline safely.");
+    } finally {
+      syncInFlight = false;
+      if (changed) {
+        persist();
+        const tag = document.activeElement ? document.activeElement.tagName : "";
+        if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+          render();
+        }
+      }
+    }
+  }
+
+  //Deterministic offline SVG QR-style matrix generator for receipts
+  function renderQrSvg(codeText) {
+    const size = 21;
+    let hash = 2166136261;
+    for (let i = 0; i < codeText.length; i++) {
+      hash ^= codeText.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    function isFinder(r, c) {
+      const inTL = r < 7 && c < 7;
+      const inTR = r < 7 && c >= size - 7;
+      const inBL = r >= size - 7 && c < 7;
+      if (!inTL && !inTR && !inBL) return null;
+      const lr = inBL ? r - (size - 7) : r;
+      const lc = inTR ? c - (size - 7) : c;
+      if (lr === 0 || lr === 6 || lc === 0 || lc === 6) return true;
+      if (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4) return true;
+      return false;
+    }
+    let rects = "";
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        const f = isFinder(r, c);
+        let dark = false;
+        if (f !== null) {
+          dark = f;
+        } else {
+          const bit = ((hash >>> ((r * size + c) % 29)) ^ (r * 31 + c * 17 + codeText.charCodeAt((r + c) % codeText.length))) & 1;
+          dark = bit === 1;
+        }
+        if (dark) {
+          rects += '<rect x="' + (c * 4) + '" y="' + (r * 4) + '" width="4" height="4" fill="#000"/>';
+        }
+      }
+    }
+    return '<svg width="92" height="92" viewBox="0 0 84 84" xmlns="http://www.w3.org/2000/svg" style="background:#fff;padding:4px">' + rects + '</svg>';
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function render() {
+    document.documentElement.lang = state.locale;
+    document.documentElement.dir = state.locale === "ar" ? "rtl" : "ltr";
+    const root = document.getElementById("app");
+
+    if (!state.currentUser) {
+      root.innerHTML = renderAuthScreen();
+      bindAuthEvents();
+      return;
+    }
+
+    let bodyHtml = "";
+    if (ui.tab === "dashboard") bodyHtml = renderDashboard();
+    else if (ui.tab === "billing") bodyHtml = renderPosBilling();
+    else if (ui.tab === "orders") bodyHtml = renderOrders();
+    else if (ui.tab === "customers") bodyHtml = renderCustomers();
+    else if (ui.tab === "reports") bodyHtml = renderReports();
+    else if (ui.tab === "settings") bodyHtml = renderSettings();
+
+    const pendingQ = state.syncQueue.length;
+
+    root.innerHTML =
+      '<div class="topbar">' +
+        '<div>' +
+          '<div class="topbar-title">' + escapeHtml(state.shop.name) + '</div>' +
+          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · ' + state.shop.currency + '</div>' +
+        '</div>' +
+        '<div class="row">' +
+          '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now">' +
+            (pendingQ === 0 && cloudConnected ? '🟢 ' + t("synced") : (pendingQ === 0 ? '⚪ Local Ready (Tap Sync)' : '🟠 ' + t("offlineQ") + ' (' + pendingQ + ')')) +
+          '</button>' +
+          '<button class="pill pill-lang" id="btn-toggle-lang">' + (state.locale === "en" ? "عربي" : "EN") + '</button>' +
+        '</div>' +
+      '</div>' +
+      (isReadOnly() ? '<div class="readonly-banner">🔒 ' + escapeHtml(t("readOnlyMsg")) + '</div>' : '') +
+      '<div class="container">' + bodyHtml + '</div>' +
+      renderBottomNav() +
+      (ui.activeReceiptOrder ? renderReceiptModal(ui.activeReceiptOrder) : '') +
+      (ui.activePaymentOrder ? renderPaymentModal(ui.activePaymentOrder) : '') +
+      (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '');
+
+    bindAppEvents();
+  }
+
+  function renderAuthScreen() {
+    return (
+      '<div class="container" style="max-width:460px;padding-top:26px">' +
+        '<div class="card" style="padding:22px">' +
+          '<div class="row-between" style="margin-bottom:10px">' +
+            '<span style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:1px">JB TECHNOLOGIES LLC</span>' +
+            '<button class="btn btn-outline btn-sm" id="auth-lang-btn">' + (state.locale === "en" ? "العربية" : "English") + '</button>' +
+          '</div>' +
+          '<h1 style="margin:0 0 4px;font-size:24px">' + escapeHtml(t("brand")) + '</h1>' +
+          '<p style="margin:0 0 18px;color:var(--slate-500);font-size:13px">' + escapeHtml(t("tagline")) + '</p>' +
+          (ui.authMode === "login" ? (
+            '<div class="field"><label>Mobile Number</label><input class="input" id="login-mobile" type="tel" value="' + (JB_BUILD_CONFIG.productionSaasMode ? '' : '09170000001') + '" placeholder="Enter registered mobile number"></div>' +
+            '<div class="field"><label>Password / PIN</label><input class="input" id="login-pin" type="password" value="' + (JB_BUILD_CONFIG.productionSaasMode ? '' : '1234') + '" placeholder="Enter password or PIN"></div>' +
+            '<button class="btn btn-primary" id="btn-do-login" style="margin-top:8px">' + escapeHtml(t("signIn")) + '</button>' +
+            (!JB_BUILD_CONFIG.productionSaasMode ? (
+              '<div style="margin-top:14px;font-size:12px;color:var(--slate-500);font-weight:700">Quick Role Login (Dev Testing Mode):</div>' +
+              '<div class="chips">' +
+                state.employees.filter(e => e.active).map(e =>
+                  '<button class="chip" data-quick-emp="' + e.id + '">' + escapeHtml(e.role.toUpperCase()) + ' (' + escapeHtml(e.name) + ')</button>'
+                ).join("") +
+              '</div>'
+            ) : '') +
+            '<button class="btn btn-outline" id="btn-switch-reg" style="margin-top:10px">' + escapeHtml(t("registerShop")) + '</button>'
+          ) : (
+            '<div class="field"><label>Laundry Shop Name</label><input class="input" id="reg-shop" placeholder="e.g. JB FreshSpin Laundry"></div>' +
+            '<div class="field"><label>Owner Full Name</label><input class="input" id="reg-owner" placeholder="Owner Name"></div>' +
+            '<div class="field"><label>Mobile Number</label><input class="input" id="reg-mobile" type="tel" placeholder="+63917... or +968..."></div>' +
+            '<div class="field"><label>PIN / Password</label><input class="input" id="reg-pin" type="password" value="1234"></div>' +
+            '<div class="field"><label>Currency</label>' +
+              '<select class="input" id="reg-currency">' +
+                '<option value="PHP">PHP (₱ — Philippine Peso)</option>' +
+                '<option value="OMR">OMR (Omani Rial — 3 Decimals)</option>' +
+                '<option value="USD">USD ($ — US Dollar)</option>' +
+                '<option value="AED">AED (UAE Dirham)</option>' +
+                '<option value="SAR">SAR (Saudi Riyal)</option>' +
+              '</select>' +
+            '</div>' +
+            '<button class="btn btn-green" id="btn-do-reg">' + escapeHtml(t("registerShop")) + '</button>' +
+            '<button class="btn btn-outline" id="btn-switch-login" style="margin-top:8px">Back to Sign In</button>'
+          )) +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderDashboard() {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayOrders = state.orders.filter(o => o.orderedAt.slice(0, 10) === todayStr);
+    const todaySales = todayOrders.reduce((s, o) => s + o.totalAmount, 0);
+    const pending = state.orders.filter(o => o.stage === "received").length;
+    const processing = state.orders.filter(o => ["processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
+    const ready = state.orders.filter(o => o.stage === "ready").length;
+    const delivered = state.orders.filter(o => o.stage === "delivered").length;
+    const outstanding = state.orders.reduce((s, o) => s + o.balanceDue, 0);
+
+    return (
+      (canRole("billing")
+        ? '<button class="btn btn-green hero-cta" id="cta-new-billing" ' + (isReadOnly() ? 'disabled' : '') + '>＋ ' + escapeHtml(t("newBilling").toUpperCase()) + '</button>'
+        : '') +
+      '<div class="grid-kpi">' +
+        kpiHtml(t("todayOrders"), todayOrders.length, "#0284C7") +
+        kpiHtml(t("todaySales"), fmtMoney(todaySales), "#16A34A") +
+        kpiHtml(t("pending"), pending, "#2563EB") +
+        kpiHtml(t("processing"), processing, "#0891B2") +
+        kpiHtml(t("ready"), ready, "#16A34A") +
+        kpiHtml(t("delivered"), delivered, "#475569") +
+        kpiHtml(t("outstanding"), fmtMoney(outstanding), "#E11D48") +
+      '</div>' +
+      '<div class="grid-actions">' +
+        (canRole("billing") ? actionTileHtml("🧾", t("newBilling"), "billing") : "") +
+        actionTileHtml("📦", t("orders"), "orders") +
+        (canRole("customers") ? actionTileHtml("👥", t("customers"), "customers") : "") +
+        actionTileHtml("🔍", "Order Tracking", "orders") +
+        (canRole("reports") ? actionTileHtml("📊", t("reports"), "reports") : "") +
+        actionTileHtml("⚙️", t("settings"), "settings") +
+      '</div>'
+    );
+  }
+
+  function kpiHtml(label, val, color) {
+    return '<div class="kpi-card"><div class="kpi-label">' + escapeHtml(label) + '</div><div class="kpi-val" style="color:' + color + '">' + escapeHtml(val) + '</div></div>';
+  }
+
+  function actionTileHtml(icon, title, targetTab) {
+    return '<div class="action-tile" data-goto-tab="' + targetTab + '"><span class="action-icon">' + icon + '</span>' + escapeHtml(title) + '</div>';
+  }
+
+  function renderPosBilling() {
+    const calc = computeCartTotals();
+    const selectedCust = state.customers.find(c => c.id === ui.selectedCustomerId);
+
+    return (
+      '<div class="pos-layout">' +
+        '<div>' +
+          '<div class="card">' +
+            '<div class="row-between" style="margin-bottom:8px">' +
+              '<strong>1. Customer</strong>' +
+              '<select class="input" id="pos-cust-select" style="max-width:230px;min-height:40px;padding:6px 10px">' +
+                '<option value="">' + escapeHtml(t("walkIn")) + '</option>' +
+                state.customers.map(c => '<option value="' + c.id + '" ' + (ui.selectedCustomerId === c.id ? 'selected' : '') + '>' + escapeHtml(c.name + ' (' + c.mobile + ')') + '</option>').join("") +
+              '</select>' +
+            '</div>' +
+            (!selectedCust ? (
+              '<div class="row">' +
+                '<input class="input" id="pos-walkin-name" placeholder="Walk-in Name (Optional)" value="' + escapeHtml(ui.walkInName) + '">' +
+                '<input class="input" id="pos-walkin-mobile" type="tel" placeholder="WhatsApp Mobile (Optional)" value="' + escapeHtml(ui.walkInMobile) + '">' +
+              '</div>'
+            ) : '<div style="font-size:13px;color:var(--green);font-weight:700">✓ ' + escapeHtml(selectedCust.name + " · " + selectedCust.mobile) + '</div>') +
+          '</div>' +
+          '<div class="garment-grid">' +
+            state.catalog.map(item => {
+              const inCart = ui.cart.find(c => c.id === item.id);
+              const name = state.locale === "ar" && item.ar ? item.ar : item.en;
+              const svc = state.locale === "ar" && item.svcAr ? item.svcAr : item.svcEn;
+              return (
+                '<button class="garment-btn ' + (inCart ? 'active' : '') + '" data-add-garment="' + item.id + '">' +
+                  (inCart ? '<span class="garment-badge">' + (item.unit === "per_kg" ? inCart.qty.toFixed(1) + ' kg' : inCart.qty) + '</span>' : '') +
+                  '<div style="font-weight:800;font-size:15px">' + escapeHtml(name) + '</div>' +
+                  '<div>' +
+                    '<div style="font-size:11px;color:var(--slate-500)">' + escapeHtml(svc) + '</div>' +
+                    '<div style="font-size:13px;font-weight:800;color:var(--green);margin-top:3px">' + fmtMoney(item.rate) + '/' + (item.unit === "per_kg" ? "kg" : "pc") + '</div>' +
+                  '</div>' +
+                '</button>'
+              );
+            }).join("") +
+          '</div>' +
+        '</div>' +
+        '<div class="card">' +
+          '<div class="row-between" style="margin-bottom:10px">' +
+            '<strong>2. Order Bill (' + calc.garments + ' items)</strong>' +
+            (ui.cart.length > 0 ? '<button class="btn btn-rose btn-sm" id="pos-clear-cart">Clear</button>' : '') +
+          '</div>' +
+          (ui.cart.length === 0
+            ? '<div style="padding:18px;text-align:center;color:var(--slate-500);font-size:13px">Tap large garment tiles to build bill in 30 seconds.</div>'
+            : ui.cart.map(line =>
+                '<div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--slate-100)">' +
+                  '<div style="flex:1">' +
+                    '<div style="font-weight:700;font-size:14px">' + escapeHtml(line.name) + '</div>' +
+                    '<div style="font-size:11px;color:var(--slate-500)">' + escapeHtml(line.svc) + ' · ' + fmtMoney(line.qty * line.rate) + '</div>' +
+                  '</div>' +
+                  '<div class="row">' +
+                    '<button class="qty-btn" data-dec-item="' + line.id + '">−</button>' +
+                    '<input class="input" data-qty-input="' + line.id + '" type="number" step="' + (line.unit === "per_kg" ? "0.5" : "1") + '" value="' + line.qty + '" style="width:68px;min-height:38px;padding:4px 6px;text-align:center;font-weight:800">' +
+                    '<button class="qty-btn" data-inc-item="' + line.id + '">＋</button>' +
+                  '</div>' +
+                '</div>'
+              ).join("")
+          ) +
+          '<div class="row" style="margin-top:12px">' +
+            '<input class="input" id="pos-discount" type="number" step="0.5" placeholder="Discount" value="' + (ui.discountVal || "") + '">' +
+            '<select class="input" id="pos-discount-type" style="width:110px">' +
+              '<option value="fixed" ' + (ui.discountType === "fixed" ? "selected" : "") + '>' + state.shop.currency + '</option>' +
+              '<option value="percentage" ' + (ui.discountType === "percentage" ? "selected" : "") + '>%</option>' +
+            '</select>' +
+          '</div>' +
+          '<div class="chips">' +
+            ['full', 'partial', 'pay_later'].map(m =>
+              '<button class="chip ' + (ui.paymentMode === m ? 'active' : '') + '" data-pay-mode="' + m + '">' +
+                escapeHtml(m === "full" ? t("payFull") : (m === "partial" ? t("payPartial") : t("payLater"))) +
+              '</button>'
+            ).join("") +
+          '</div>' +
+          (ui.paymentMode === "partial"
+            ? '<div class="field"><label>Partial Amount Paid</label><input class="input" id="pos-partial" type="number" step="0.01" value="' + ui.partialPaid + '"></div>'
+            : '') +
+          (ui.paymentMode !== "pay_later"
+            ? '<div class="chips">' +
+                ['cash', 'card', 'bank_transfer', 'other'].map(pm =>
+                  '<button class="chip ' + (ui.paymentMethod === pm ? 'active' : '') + '" data-pay-method="' + pm + '">' + pm.replace("_", " ").toUpperCase() + '</button>'
+                ).join("") +
+              '</div>'
+            : '') +
+          '<div class="chips">' +
+            [{d:0,l:"Express Today"},{d:1,l:"Ready Tomorrow"},{d:2,l:"In 2 Days"}].map(o =>
+              '<button class="chip ' + (ui.readyDays === o.d ? 'active' : '') + '" data-ready-days="' + o.d + '">' + o.l + '</button>'
+            ).join("") +
+          '</div>' +
+          '<input class="input" id="pos-notes" placeholder="Special instructions (e.g. light starch, delicate)..." value="' + escapeHtml(ui.notes) + '" style="margin-top:6px">' +
+          '<div style="border-top:1px solid var(--slate-200);margin-top:12px;padding-top:10px;font-size:14px">' +
+            '<div class="row-between"><span>Subtotal</span><span>' + fmtMoney(calc.subtotal) + '</span></div>' +
+            (calc.discountAmount > 0 ? '<div class="row-between" style="color:var(--rose)"><span>Discount</span><span>-' + fmtMoney(calc.discountAmount) + '</span></div>' : '') +
+            (state.shop.vatEnabled ? '<div class="row-between"><span>VAT (' + state.shop.vatRate + '%)</span><span>' + fmtMoney(calc.vatAmount) + '</span></div>' : '') +
+            '<div class="row-between" style="font-size:19px;font-weight:800;margin:6px 0"><span>TOTAL</span><span>' + fmtMoney(calc.total) + '</span></div>' +
+            '<div class="row-between"><span>Paid</span><span>' + fmtMoney(calc.paid) + '</span></div>' +
+            '<div class="row-between" style="font-weight:800;color:' + (calc.balance > 0 ? 'var(--rose)' : 'var(--green)') + '"><span>Balance Due</span><span>' + fmtMoney(calc.balance) + '</span></div>' +
+          '</div>' +
+          '<button class="btn btn-green" id="pos-checkout-btn" style="margin-top:14px;min-height:58px" ' + (ui.cart.length === 0 || isReadOnly() ? 'disabled' : '') + '>🖨️ ' + escapeHtml(t("saveAndPrint")) + '</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderOrders() {
+    const q = ui.orderSearch.trim().toLowerCase();
+    const list = state.orders.filter(o => {
+      if (ui.stageFilter && o.stage !== ui.stageFilter) return false;
+      if (!q) return true;
+      return o.orderNumber.toLowerCase().includes(q) ||
+        o.invoiceNumber.toLowerCase().includes(q) ||
+        o.customerName.toLowerCase().includes(q) ||
+        (o.customerMobile || "").toLowerCase().includes(q);
+    });
+
+    return (
+      '<div class="card">' +
+        '<input class="input" id="order-search-input" placeholder="Search Order No (JB-1001), Customer Name, Mobile or QR..." value="' + escapeHtml(ui.orderSearch) + '">' +
+        '<div class="chips">' +
+          '<button class="chip ' + (!ui.stageFilter ? 'active' : '') + '" data-stage-filter="">All (' + state.orders.length + ')</button>' +
+          state.stages.map(s =>
+            '<button class="chip ' + (ui.stageFilter === s.code ? 'active' : '') + '" data-stage-filter="' + s.code + '">' +
+              escapeHtml(state.locale === "ar" ? s.ar : s.en) +
+            '</button>'
+          ).join("") +
+        '</div>' +
+      '</div>' +
+      (list.length === 0
+        ? '<div class="card" style="text-align:center;color:var(--slate-500);padding:28px">No matching laundry orders yet.</div>'
+        : list.map(o => {
+            const stIdx = state.stages.findIndex(s => s.code === o.stage);
+            const curStage = state.stages[stIdx] || state.stages[0];
+            const nextStage = (stIdx >= 0 && stIdx + 1 < state.stages.length) ? state.stages[stIdx + 1] : null;
+            return (
+              '<div class="card">' +
+                '<div class="row-between">' +
+                  '<div style="font-size:18px;font-weight:800">' + escapeHtml(o.orderNumber) + ' <span style="font-size:12px;color:var(--slate-500);font-weight:600">(' + escapeHtml(o.invoiceNumber) + ')</span></div>' +
+                  '<span class="stage-badge" style="background:' + curStage.color + '">' + escapeHtml(state.locale === "ar" ? curStage.ar : curStage.en) + '</span>' +
+                '</div>' +
+                '<div style="margin-top:6px;font-weight:700">' + escapeHtml(o.customerName) + (o.customerMobile ? ' · ' + escapeHtml(o.customerMobile) : '') + '</div>' +
+                '<div style="font-size:12px;color:var(--slate-500);margin-top:3px">' +
+                  'Ordered: ' + o.orderedAt.slice(0, 16).replace("T", " ") + ' · Ready: ' + o.expectedDate.slice(0, 10) +
+                '</div>' +
+                '<div style="font-size:13px;margin-top:6px">' +
+                  'Items: <b>' + o.garments + '</b> · Total: <b>' + fmtMoney(o.totalAmount) + '</b> · Balance: <b style="color:' + (o.balanceDue > 0 ? 'var(--rose)' : 'var(--green)') + '">' + fmtMoney(o.balanceDue) + ' (' + o.paymentStatus.toUpperCase() + ')</b>' +
+                '</div>' +
+                '<div class="chips" style="margin-top:10px">' +
+                  (nextStage && !isReadOnly()
+                    ? '<button class="btn btn-primary btn-sm" style="background:' + nextStage.color + '" data-advance-order="' + o.id + '">➔ Move to ' + escapeHtml(state.locale === "ar" ? nextStage.ar : nextStage.en) + '</button>'
+                    : '') +
+                  (canRole("payments") && o.balanceDue > 0 && !isReadOnly()
+                    ? '<button class="btn btn-outline btn-sm" data-pay-order="' + o.id + '">💳 Collect Balance</button>'
+                    : '') +
+                  '<button class="btn btn-outline btn-sm" data-view-receipt="' + o.id + '">🧾 Receipt / Print</button>' +
+                  (o.customerMobile
+                    ? '<button class="btn btn-outline btn-sm" data-wa-ready="' + o.id + '">💬 WhatsApp Notify</button>'
+                    : '') +
+                '</div>' +
+              '</div>'
+            );
+          }).join("")
+      )
+    );
+  }
+
+  function renderCustomers() {
+    const q = ui.customerSearch.trim().toLowerCase();
+    const list = state.customers.filter(c => !q || c.name.toLowerCase().includes(q) || c.mobile.toLowerCase().includes(q));
+
+    return (
+      (!isReadOnly() ? (
+        '<div class="card">' +
+          '<strong>Add New Customer</strong>' +
+          '<div class="row" style="margin-top:8px">' +
+            '<input class="input" id="cust-new-name" placeholder="Full Name *">' +
+            '<input class="input" id="cust-new-mobile" type="tel" placeholder="Mobile Number *">' +
+          '</div>' +
+          '<div class="row" style="margin-top:8px">' +
+            '<input class="input" id="cust-new-addr" placeholder="Address (Optional)">' +
+            '<button class="btn btn-primary btn-sm" id="btn-save-cust" style="min-height:46px;white-space:nowrap">＋ Save</button>' +
+          '</div>' +
+        '</div>'
+      ) : '') +
+      '<div class="card">' +
+        '<input class="input" id="cust-search" placeholder="Search customer by mobile number or name..." value="' + escapeHtml(ui.customerSearch) + '">' +
+      '</div>' +
+      list.map(c => {
+        const custOrders = state.orders.filter(o => o.customerId === c.id || o.customerMobile === c.mobile);
+        const due = custOrders.reduce((s, o) => s + o.balanceDue, 0);
+        return (
+          '<div class="card row-between">' +
+            '<div>' +
+              '<div style="font-weight:800;font-size:16px">' + escapeHtml(c.name) + '</div>' +
+              '<div style="font-size:13px;color:var(--slate-500)">' + escapeHtml(c.mobile) + (c.address ? ' · ' + escapeHtml(c.address) : '') + '</div>' +
+              '<div style="font-size:12px;margin-top:4px">Orders: <b>' + custOrders.length + '</b> · Pending: <b style="color:' + (due > 0 ? 'var(--rose)' : 'var(--green)') + '">' + fmtMoney(due) + '</b></div>' +
+            '</div>' +
+            '<button class="btn btn-outline btn-sm" data-cust-history="' + c.id + '">Invoices (' + custOrders.length + ')</button>' +
+          '</div>'
+        );
+      }).join("")
+    );
+  }
+
+  function renderReports() {
+    const today = new Date().toISOString().slice(0, 10);
+    const month = today.slice(0, 7);
+    const dailySales = state.orders.filter(o => o.orderedAt.slice(0, 10) === today).reduce((s, o) => s + o.totalAmount, 0);
+    const monthlySales = state.orders.filter(o => o.orderedAt.slice(0, 7) === month).reduce((s, o) => s + o.totalAmount, 0);
+    const pending = state.orders.filter(o => ["received", "processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
+    const ready = state.orders.filter(o => o.stage === "ready").length;
+    const delivered = state.orders.filter(o => o.stage === "delivered").length;
+    const cashCol = state.payments.filter(p => p.type === "payment" && p.method === "cash").reduce((s, p) => s + p.amount, 0);
+    const cardCol = state.payments.filter(p => p.type === "payment" && p.method === "card").reduce((s, p) => s + p.amount, 0);
+    const outstanding = state.orders.reduce((s, o) => s + o.balanceDue, 0);
+
+    const svcMap = {};
+    state.orders.forEach(o => {
+      o.items.forEach(i => {
+        const k = i.name + " (" + i.svc + ")";
+        svcMap[k] = (svcMap[k] || 0) + i.lineTotal;
+      });
+    });
+    const topSvcs = Object.keys(svcMap).map(k => ({ k, v: svcMap[k] })).sort((a, b) => b.v - a.v);
+
+    return (
+      '<div class="row-between" style="margin-bottom:12px">' +
+        '<h2 style="margin:0;font-size:19px">Business Reports</h2>' +
+        '<button class="btn btn-primary btn-sm" id="btn-export-csv">⬇ Export CSV</button>' +
+      '</div>' +
+      '<div class="grid-kpi">' +
+        kpiHtml("1. Daily Sales", fmtMoney(dailySales), "#16A34A") +
+        kpiHtml("2. Monthly Sales", fmtMoney(monthlySales), "#0284C7") +
+        kpiHtml("3. Total Orders", state.orders.length, "#0284C7") +
+        kpiHtml("4. Pending Orders", pending, "#D97706") +
+        kpiHtml("5. Ready Orders", ready, "#16A34A") +
+        kpiHtml("6. Delivered Orders", delivered, "#475569") +
+        kpiHtml("7. Cash Collections", fmtMoney(cashCol), "#16A34A") +
+        kpiHtml("8. Card Collections", fmtMoney(cardCol), "#7C3AED") +
+        kpiHtml("9. Outstanding Balance", fmtMoney(outstanding), "#E11D48") +
+      '</div>' +
+      '<div class="card">' +
+        '<strong>10. Most Frequently Used Services</strong>' +
+        (topSvcs.length === 0
+          ? '<p style="color:var(--slate-500);font-size:13px">No billed items yet.</p>'
+          : topSvcs.map(s => '<div class="row-between" style="padding:7px 0;border-bottom:1px solid var(--slate-100)"><span>' + escapeHtml(s.k) + '</span><b>' + fmtMoney(s.v) + '</b></div>').join("")
+        ) +
+      '</div>' +
+      '<div class="card">' +
+        '<strong>WhatsApp & SMS Notification Delivery History (' + state.notifications.length + ')</strong>' +
+        (state.notifications.length === 0
+          ? '<p style="color:var(--slate-500);font-size:13px">Automatic Order-Received & Order-Ready messages appear here.</p>'
+          : state.notifications.slice(0, 12).map(n =>
+              '<div style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:12px">' +
+                '<div class="row-between"><b>' + escapeHtml(n.orderNumber) + ' · ' + escapeHtml(n.eventType.toUpperCase()) + ' (' + n.channel.toUpperCase() + ')</b>' +
+                '<span style="color:var(--primary);font-weight:800">' + escapeHtml(n.status.toUpperCase()) + '</span></div>' +
+                '<div style="color:var(--slate-500)">To: ' + escapeHtml(n.mobile) + '</div>' +
+              '</div>'
+            ).join("")
+        ) +
+      '</div>'
+    );
+  }
+
+  function renderSettings() {
+    const isOwner = canRole("settings_admin");
+    return (
+      '<div class="card">' +
+        '<strong>Shop Configuration & Thermal Printer</strong>' +
+        '<div class="field" style="margin-top:10px"><label>Shop Name</label><input class="input" id="set-shop-name" value="' + escapeHtml(state.shop.name) + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
+        '<div class="row">' +
+          '<div class="field" style="flex:1"><label>Currency</label>' +
+            '<select class="input" id="set-currency" ' + (!isOwner ? 'disabled' : '') + '>' +
+              ['PHP', 'OMR', 'USD', 'AED', 'SAR'].map(c => '<option value="' + c + '" ' + (state.shop.currency === c ? 'selected' : '') + '>' + c + '</option>').join("") +
+            '</select>' +
+          '</div>' +
+          '<div class="field" style="flex:1"><label>VAT Rate (%)</label><input class="input" id="set-vat" type="number" step="0.5" value="' + state.shop.vatRate + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
+          '<div class="field" style="flex:1"><label>Receipt Paper</label>' +
+            '<select class="input" id="set-paper" ' + (!isOwner ? 'disabled' : '') + '>' +
+              '<option value="58" ' + (state.shop.paperWidth === 58 ? 'selected' : '') + '>58 mm Thermal</option>' +
+              '<option value="80" ' + (state.shop.paperWidth === 80 ? 'selected' : '') + '>80 mm Thermal</option>' +
+            '</select>' +
+          '</div>' +
+        '</div>' +
+        (!JB_BUILD_CONFIG.productionSaasMode
+          ? '<div class="field"><label>Cloud Backend Sync API URL</label><input class="input" id="set-api-url" placeholder="https://your-app.onrender.com/api/v1" value="' + escapeHtml(state.shop.apiBaseUrl) + '" ' + (!isOwner ? 'disabled' : '') + '></div>'
+          : '<input type="hidden" id="set-api-url" value="' + escapeHtml(JB_BUILD_CONFIG.lockedCloudApiUrl) + '">') +
+        (isOwner ? '<button class="btn btn-primary btn-sm" id="btn-save-shop-settings">Save Shop Settings</button>' : '') +
+      '</div>' +
+      '<div class="card">' +
+        '<strong>JB Laundry SaaS Subscription</strong>' +
+        '<div style="font-size:13px;margin:6px 0">Current Plan: <b>' + escapeHtml(state.shop.subscriptionPlan) + '</b> · Status: <b>' + escapeHtml(state.shop.subscriptionStatus.toUpperCase()) + '</b>' + (state.shop.expiresAt ? ' · Expires: <b>' + escapeHtml(state.shop.expiresAt) + '</b>' : '') + '</div>' +
+        '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">Starter: OMR 5/mo (PHP 699/mo) · Standard: OMR 8/mo (PHP 1,199/mo)</div>' +
+        (isOwner && !JB_BUILD_CONFIG.productionSaasMode ? (
+          '<div class="chips">' +
+            '<button class="btn btn-outline btn-sm" id="btn-sim-expire">' + (isReadOnly() ? '✓ Renew / Reactivate Subscription' : 'Simulate Subscription Expiry (Read-Only Test)') + '</button>' +
+          '</div>'
+        ) : '') +
+      '</div>' +
+      (isOwner ? (
+        '<div class="card">' +
+          '<strong>Garment & Service Price Setup</strong>' +
+          '<div class="row" style="margin-top:8px">' +
+            '<input class="input" id="cat-new-name" placeholder="Garment (e.g. Jacket)">' +
+            '<input class="input" id="cat-new-svc" value="Washing & Ironing" placeholder="Service">' +
+          '</div>' +
+          '<div class="row" style="margin-top:8px">' +
+            '<select class="input" id="cat-new-unit"><option value="per_piece">Per Piece</option><option value="per_kg">Per Kilo</option></select>' +
+            '<input class="input" id="cat-new-rate" type="number" step="0.01" placeholder="Rate">' +
+            '<button class="btn btn-green btn-sm" id="btn-add-catalog" style="min-height:46px">＋ Add</button>' +
+          '</div>' +
+        '</div>'
+      ) : '') +
+      '<button class="btn btn-rose" id="btn-logout">Sign Out (' + escapeHtml(state.currentUser.name) + ')</button>'
+    );
+  }
+
+  function renderBottomNav() {
+    const items = [
+      { id: "dashboard", ico: "🏠", label: t("dashboard"), ok: true },
+      { id: "billing",   ico: "🧾", label: t("newBilling"), ok: canRole("billing") },
+      { id: "orders",    ico: "📦", label: t("orders"), ok: true },
+      { id: "customers", ico: "👥", label: t("customers"), ok: canRole("customers") },
+      { id: "reports",   ico: "📊", label: t("reports"), ok: canRole("reports") },
+      { id: "settings",  ico: "⚙️", label: t("settings"), ok: true }
+    ].filter(i => i.ok);
+
+    return '<nav class="bottom-nav">' + items.map(i =>
+      '<button class="nav-btn ' + (ui.tab === i.id ? 'active' : '') + '" data-goto-tab="' + i.id + '">' +
+        '<span class="nav-ico">' + i.ico + '</span><span>' + escapeHtml(i.label) + '</span>' +
+      '</button>'
+    ).join("") + '</nav>';
+  }
+
+  function renderReceiptModal(order) {
+    const wClass = state.shop.paperWidth >= 80 ? "w80" : "w58";
+    return (
+      '<div class="modal-backdrop" id="modal-close-bg">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div class="row-between">' +
+            '<strong>Thermal Receipt (' + state.shop.paperWidth + 'mm)</strong>' +
+            '<button class="btn btn-outline btn-sm" id="btn-close-receipt">✕</button>' +
+          '</div>' +
+          '<div id="printable-receipt" class="receipt-paper ' + wClass + '">' +
+            '<div style="text-align:center;font-weight:800;font-size:15px">' + escapeHtml(state.shop.name) + '</div>' +
+            '<div style="text-align:center;font-size:11px">' + escapeHtml(state.shop.address) + '</div>' +
+            '<div style="text-align:center;font-size:11px">Tel: ' + escapeHtml(state.shop.phone) + '</div>' +
+            (state.shop.vatReg ? '<div style="text-align:center;font-size:11px">VAT: ' + escapeHtml(state.shop.vatReg) + '</div>' : '') +
+            '<hr style="border:none;border-top:1px dashed #000">' +
+            '<div>Order No: <b>' + escapeHtml(order.orderNumber) + '</b></div>' +
+            '<div>Invoice: ' + escapeHtml(order.invoiceNumber) + '</div>' +
+            '<div>Date: ' + escapeHtml(order.orderedAt.slice(0, 16).replace("T", " ")) + '</div>' +
+            '<div>Customer: ' + escapeHtml(order.customerName) + '</div>' +
+            (order.customerMobile ? '<div>Mobile: ' + escapeHtml(order.customerMobile) + '</div>' : '') +
+            '<div>Expected Ready: ' + escapeHtml(order.expectedDate.slice(0, 10)) + '</div>' +
+            '<hr style="border:none;border-top:1px dashed #000">' +
+            order.items.map(i =>
+              '<div class="row-between"><span>' + escapeHtml(i.name) + ' x' + (i.unit === "per_kg" ? i.qty + 'kg' : i.qty) + '</span><span>' + fmtMoney(i.lineTotal) + '</span></div>'
+            ).join("") +
+            '<hr style="border:none;border-top:1px dashed #000">' +
+            '<div class="row-between"><span>Subtotal:</span><span>' + fmtMoney(order.subtotal) + '</span></div>' +
+            (order.discountAmount > 0 ? '<div class="row-between"><span>Discount:</span><span>-' + fmtMoney(order.discountAmount) + '</span></div>' : '') +
+            '<div class="row-between"><span>VAT:</span><span>' + fmtMoney(order.vatAmount) + '</span></div>' +
+            '<div class="row-between" style="font-weight:800;font-size:14px"><span>TOTAL:</span><span>' + fmtMoney(order.totalAmount) + '</span></div>' +
+            '<div class="row-between"><span>Paid:</span><span>' + fmtMoney(order.amountPaid) + '</span></div>' +
+            '<div class="row-between" style="font-weight:800"><span>Balance Due:</span><span>' + fmtMoney(order.balanceDue) + '</span></div>' +
+            '<div class="row-between"><span>Status:</span><span>' + escapeHtml(order.paymentStatus.toUpperCase()) + '</span></div>' +
+            '<div style="text-align:center;margin-top:10px">' + renderQrSvg(order.orderNumber) + '<div style="font-size:10px">' + escapeHtml(order.orderNumber) + '</div></div>' +
+            '<div style="text-align:center;font-size:10px;margin-top:6px">Thank you for choosing ' + escapeHtml(state.shop.name) + '!</div>' +
+          '</div>' +
+          '<button class="btn btn-primary" id="btn-native-print">🖨️ Print Thermal / Save PDF</button>' +
+          '<button class="btn btn-green" id="btn-wa-share" style="margin-top:8px">💬 Share Invoice on WhatsApp</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderPaymentModal(order) {
+    return (
+      '<div class="modal-backdrop" id="modal-pay-bg">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<strong>Collect Balance — ' + escapeHtml(order.orderNumber) + '</strong>' +
+          '<p style="font-size:13px;color:var(--slate-500)">Outstanding Balance: <b>' + fmtMoney(order.balanceDue) + '</b></p>' +
+          '<div class="field"><label>Amount</label><input class="input" id="collect-amt" type="number" step="0.01" value="' + order.balanceDue + '"></div>' +
+          '<div class="field"><label>Payment Method</label>' +
+            '<select class="input" id="collect-method"><option value="cash">Cash</option><option value="card">Card</option><option value="bank_transfer">Bank Transfer</option></select>' +
+          '</div>' +
+          '<div class="row" style="margin-top:12px">' +
+            '<button class="btn btn-outline" id="btn-cancel-pay">Cancel</button>' +
+            '<button class="btn btn-green" id="btn-confirm-pay">Confirm Payment</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderCustomerHistoryModal(cust) {
+    const orders = state.orders.filter(o => o.customerId === cust.id || o.customerMobile === cust.mobile);
+    return (
+      '<div class="modal-backdrop" id="modal-hist-bg">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div class="row-between"><strong>' + escapeHtml(cust.name) + ' — Invoices</strong><button class="btn btn-outline btn-sm" id="btn-close-hist">✕</button></div>' +
+          '<div style="font-size:12px;color:var(--slate-500);margin:4px 0 10px">' + escapeHtml(cust.mobile) + '</div>' +
+          (orders.length === 0
+            ? '<p style="font-size:13px;color:var(--slate-500)">No previous orders.</p>'
+            : orders.map(o =>
+                '<div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:13px">' +
+                  '<div><b>' + escapeHtml(o.orderNumber) + '</b> (' + o.stage.toUpperCase() + ')<div style="font-size:11px;color:var(--slate-500)">' + o.orderedAt.slice(0, 10) + '</div></div>' +
+                  '<div style="text-align:end"><b>' + fmtMoney(o.totalAmount) + '</b><div style="font-size:11px;color:var(--rose)">Due: ' + fmtMoney(o.balanceDue) + '</div></div>' +
+                '</div>'
+              ).join("")
+          ) +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function bindAuthEvents() {
+    const langBtn = document.getElementById("auth-lang-btn");
+    if (langBtn) langBtn.onclick = () => { state.locale = state.locale === "en" ? "ar" : "en"; persist(); render(); };
+
+    const swReg = document.getElementById("btn-switch-reg");
+    if (swReg) swReg.onclick = () => { ui.authMode = "register"; render(); };
+
+    const swLog = document.getElementById("btn-switch-login");
+    if (swLog) swLog.onclick = () => { ui.authMode = "login"; render(); };
+
+    document.querySelectorAll("[data-quick-emp]").forEach(btn => {
+      btn.onclick = () => {
+        const emp = state.employees.find(e => String(e.id) === btn.getAttribute("data-quick-emp"));
+        if (emp) {
+          state.currentUser = emp;
+          ui.tab = emp.role === "staff" ? "orders" : "dashboard";
+          persist();
+          render();
+        }
+      };
+    });
+
+    const loginBtn = document.getElementById("btn-do-login");
+    if (loginBtn) loginBtn.onclick = async () => {
+      const mob = document.getElementById("login-mobile").value.trim();
+      const pin = document.getElementById("login-pin").value.trim();
+      if (!mob || !pin) { toast("Enter mobile number and password/PIN."); return; }
+
+      const base = (JB_BUILD_CONFIG.productionSaasMode ? JB_BUILD_CONFIG.lockedCloudApiUrl : state.shop.apiBaseUrl || "").replace(/\/$/, "");
+      if (base) {
+        try {
+          const res = await fetch(base + "/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify({ mobile: mob, password: pin })
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            if (state.shop.phone !== data.shop.phone) {
+              state.orders = [];
+              state.customers = [];
+              state.payments = [];
+              state.notifications = [];
+              state.syncQueue = [];
+            }
+            Object.assign(state.shop, data.shop, { authToken: data.token, apiBaseUrl: base });
+            state.currentUser = { id: data.user.id, name: data.user.name, mobile: data.user.mobile, pin: pin, role: data.user.role, active: true };
+            const exIdx = state.employees.findIndex(e => e.mobile === mob);
+            if (exIdx >= 0) state.employees[exIdx] = state.currentUser;
+            else state.employees.unshift(state.currentUser);
+            ui.tab = data.user.role === "staff" ? "orders" : "dashboard";
+            persist();
+            render();
+            tryCloudSync(false);
+            return;
+          } else if (res.status === 401 || res.status === 403) {
+            toast(data.message || "Invalid login credentials.");
+            return;
+          }
+        } catch (e) {
+          // Offline fallback to cached employee credentials on device
+        }
+      }
+
+      const match = state.employees.find(e => e.active && e.mobile === mob && e.pin === pin);
+      if (match) {
+        state.currentUser = match;
+        ui.tab = match.role === "staff" ? "orders" : "dashboard";
+        persist();
+        render();
+      } else {
+        toast("Cannot verify credentials (check password or internet connection).");
+      }
+    };
+
+    const regBtn = document.getElementById("btn-do-reg");
+    if (regBtn) regBtn.onclick = async () => {
+      const sName = document.getElementById("reg-shop").value.trim();
+      const oName = document.getElementById("reg-owner").value.trim();
+      const mob = document.getElementById("reg-mobile").value.trim();
+      const pin = document.getElementById("reg-pin").value.trim() || "1234";
+      const cur = document.getElementById("reg-currency").value;
+      if (!sName || !oName || !mob) { toast("Please fill shop name, owner, and mobile."); return; }
+
+      const base = (JB_BUILD_CONFIG.productionSaasMode ? JB_BUILD_CONFIG.lockedCloudApiUrl : state.shop.apiBaseUrl || "").replace(/\/$/, "");
+      if (base) {
+        try {
+          const res = await fetch(base + "/auth/register-shop", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify({ shop_name: sName, owner_name: oName, mobile: mob, password: pin, currency_code: cur })
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            state.orders = [];
+            state.customers = [];
+            state.payments = [];
+            state.notifications = [];
+            state.syncQueue = [];
+            Object.assign(state.shop, data.shop, { authToken: data.token, apiBaseUrl: base, decimals: cur === "OMR" ? 3 : 2 });
+            const owner = { id: data.user.id, name: oName, mobile: mob, pin: pin, role: "owner", active: true };
+            state.employees = [owner];
+            state.currentUser = owner;
+            ui.tab = "dashboard";
+            persist();
+            render();
+            toast("14-Day Free Trial Activated!");
+            return;
+          } else if (res.status === 422) {
+            toast(data.message || "Registration validation failed.");
+            return;
+          }
+        } catch (e) {
+          if (JB_BUILD_CONFIG.productionSaasMode) {
+            toast("Internet connection required to register a new shop trial.");
+            return;
+          }
+        }
+      }
+
+      state.shop.name = sName;
+      state.shop.phone = mob;
+      state.shop.currency = cur;
+      state.shop.decimals = cur === "OMR" ? 3 : 2;
+      state.shop.vatRate = cur === "OMR" ? 5.0 : 12.0;
+      const owner = { id: Date.now(), name: oName, mobile: mob, pin: pin, role: "owner", active: true };
+      state.employees.unshift(owner);
+      state.currentUser = owner;
+      ui.tab = "dashboard";
+      persist();
+      render();
+    };
+  }
+
+  function bindAppEvents() {
+    const langBtn = document.getElementById("btn-toggle-lang");
+    if (langBtn) langBtn.onclick = () => { state.locale = state.locale === "en" ? "ar" : "en"; persist(); render(); };
+
+    const syncBtn = document.getElementById("btn-sync-now");
+    if (syncBtn) syncBtn.onclick = () => {
+      if (!state.shop.apiBaseUrl) toast("Set Cloud API URL in Settings to sync.");
+      else tryCloudSync(true);
+    };
+
+    const ctaNew = document.getElementById("cta-new-billing");
+    if (ctaNew) ctaNew.onclick = () => { ui.tab = "billing"; render(); };
+
+    document.querySelectorAll("[data-goto-tab]").forEach(el => {
+      el.onclick = () => { ui.tab = el.getAttribute("data-goto-tab"); render(); };
+    });
+
+    // POS Events
+    const custSel = document.getElementById("pos-cust-select");
+    if (custSel) custSel.onchange = () => { ui.selectedCustomerId = custSel.value; render(); };
+
+    const wName = document.getElementById("pos-walkin-name");
+    if (wName) wName.oninput = () => { ui.walkInName = wName.value; };
+    const wMob = document.getElementById("pos-walkin-mobile");
+    if (wMob) wMob.oninput = () => { ui.walkInMobile = wMob.value; };
+
+    document.querySelectorAll("[data-add-garment]").forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.getAttribute("data-add-garment"));
+        const cat = state.catalog.find(c => c.id === id);
+        if (!cat) return;
+        const ex = ui.cart.find(c => c.id === id);
+        if (ex) ex.qty = roundDec(ex.qty + 1);
+        else ui.cart.push({ id: cat.id, name: cat.en, svc: cat.svcEn, unit: cat.unit, rate: cat.rate, qty: 1 });
+        render();
+      };
+    });
+
+    document.querySelectorAll("[data-inc-item]").forEach(btn => {
+      btn.onclick = () => {
+        const line = ui.cart.find(c => c.id === Number(btn.getAttribute("data-inc-item")));
+        if (line) { line.qty = roundDec(line.qty + (line.unit === "per_kg" ? 0.5 : 1)); render(); }
+      };
+    });
+
+    document.querySelectorAll("[data-dec-item]").forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.getAttribute("data-dec-item"));
+        const idx = ui.cart.findIndex(c => c.id === id);
+        if (idx >= 0) {
+          const step = ui.cart[idx].unit === "per_kg" ? 0.5 : 1;
+          ui.cart[idx].qty = roundDec(ui.cart[idx].qty - step);
+          if (ui.cart[idx].qty <= 0) ui.cart.splice(idx, 1);
+          render();
+        }
+      };
+    });
+
+    document.querySelectorAll("[data-qty-input]").forEach(inp => {
+      inp.onchange = () => {
+        const id = Number(inp.getAttribute("data-qty-input"));
+        const val = Number(inp.value) || 0;
+        const idx = ui.cart.findIndex(c => c.id === id);
+        if (idx >= 0) {
+          if (val <= 0) ui.cart.splice(idx, 1);
+          else ui.cart[idx].qty = val;
+          render();
+        }
+      };
+    });
+
+    const clearCartBtn = document.getElementById("pos-clear-cart");
+    if (clearCartBtn) clearCartBtn.onclick = () => { ui.cart = []; render(); };
+
+    const discInp = document.getElementById("pos-discount");
+    if (discInp) discInp.oninput = () => { ui.discountVal = Number(discInp.value) || 0; render(); };
+    const discType = document.getElementById("pos-discount-type");
+    if (discType) discType.onchange = () => { ui.discountType = discType.value; render(); };
+
+    document.querySelectorAll("[data-pay-mode]").forEach(b => {
+      b.onclick = () => { ui.paymentMode = b.getAttribute("data-pay-mode"); render(); };
+    });
+    const partInp = document.getElementById("pos-partial");
+    if (partInp) partInp.oninput = () => { ui.partialPaid = Number(partInp.value) || 0; render(); };
+
+    document.querySelectorAll("[data-pay-method]").forEach(b => {
+      b.onclick = () => { ui.paymentMethod = b.getAttribute("data-pay-method"); render(); };
+    });
+    document.querySelectorAll("[data-ready-days]").forEach(b => {
+      b.onclick = () => { ui.readyDays = Number(b.getAttribute("data-ready-days")); render(); };
+    });
+
+    const notesInp = document.getElementById("pos-notes");
+    if (notesInp) notesInp.oninput = () => { ui.notes = notesInp.value; };
+
+    const checkoutBtn = document.getElementById("pos-checkout-btn");
+    if (checkoutBtn) checkoutBtn.onclick = () => {
+      if (ui.cart.length === 0 || isReadOnly()) return;
+      const calc = computeCartTotals();
+      const seq = state.shop.nextSeq++;
+      const orderNo = state.shop.prefix + "-" + seq;
+      const invNo = "INV-" + new Date().getFullYear() + "-" + String(seq).padStart(6, "0");
+      const cust = state.customers.find(c => c.id === ui.selectedCustomerId);
+      const now = new Date();
+      const exp = new Date(now.getTime() + ui.readyDays * 86400000);
+
+      const order = {
+        id: "ord-" + Date.now(),
+        orderNumber: orderNo,
+        invoiceNumber: invNo,
+        customerId: cust ? cust.id : null,
+        customerName: cust ? cust.name : (ui.walkInName.trim() || "Walk-in Customer"),
+        customerMobile: cust ? cust.mobile : ui.walkInMobile.trim(),
+        items: calc.lines,
+        garments: calc.garments,
+        subtotal: calc.subtotal,
+        discountAmount: calc.discountAmount,
+        vatAmount: calc.vatAmount,
+        totalAmount: calc.total,
+        amountPaid: calc.paid,
+        balanceDue: calc.balance,
+        paymentStatus: calc.paymentStatus,
+        stage: "received",
+        notes: ui.notes.trim(),
+        orderedAt: now.toISOString(),
+        expectedDate: exp.toISOString(),
+        synced: false
+      };
+
+      state.orders.unshift(order);
+      if (calc.paid > 0) {
+        state.payments.unshift({
+          id: "pay-" + Date.now(),
+          orderId: order.id,
+          type: "payment",
+          method: ui.paymentMethod,
+          amount: calc.paid,
+          paidAt: now.toISOString()
+        });
+      }
+      recordNotification(order, "order_received", false);
+      enqueueSync("order", order.id, "create", order);
+
+      ui.cart = [];
+      ui.discountVal = 0;
+      ui.partialPaid = 0;
+      ui.notes = "";
+      ui.walkInName = "";
+      ui.walkInMobile = "";
+      ui.activeReceiptOrder = order;
+      persist();
+      render();
+    };
+
+    // Orders & Tracking Events
+    const ordSearch = document.getElementById("order-search-input");
+    if (ordSearch) ordSearch.oninput = () => { ui.orderSearch = ordSearch.value; render(); };
+
+    document.querySelectorAll("[data-stage-filter]").forEach(b => {
+      b.onclick = () => { ui.stageFilter = b.getAttribute("data-stage-filter"); render(); };
+    });
+
+    document.querySelectorAll("[data-advance-order]").forEach(b => {
+      b.onclick = () => {
+        const ord = state.orders.find(o => o.id === b.getAttribute("data-advance-order"));
+        if (!ord) return;
+        const idx = state.stages.findIndex(s => s.code === ord.stage);
+        if (idx >= 0 && idx + 1 < state.stages.length) {
+          const next = state.stages[idx + 1];
+          ord.stage = next.code;
+          if (next.notif) recordNotification(ord, next.notif, false);
+          enqueueSync("status_update", ord.id, "update_status", { to_stage_code: next.code });
+          persist();
+          render();
+          toast(ord.orderNumber + " -> " + next.en);
+        }
+      };
+    });
+
+    document.querySelectorAll("[data-view-receipt]").forEach(b => {
+      b.onclick = () => {
+        ui.activeReceiptOrder = state.orders.find(o => o.id === b.getAttribute("data-view-receipt")) || null;
+        render();
+      };
+    });
+
+    document.querySelectorAll("[data-pay-order]").forEach(b => {
+      b.onclick = () => {
+        ui.activePaymentOrder = state.orders.find(o => o.id === b.getAttribute("data-pay-order")) || null;
+        render();
+      };
+    });
+
+    document.querySelectorAll("[data-wa-ready]").forEach(b => {
+      b.onclick = () => {
+        const ord = state.orders.find(o => o.id === b.getAttribute("data-wa-ready"));
+        if (!ord) return;
+        const evType = ord.stage === "ready" ? "order_ready" : (ord.balanceDue > 0 ? "payment_reminder" : "order_received");
+        const msg = buildWhatsAppTemplate(evType, ord);
+        recordNotification(ord, evType, true);
+        persist();
+        if (window.JBAndroid && window.JBAndroid.openWhatsApp) {
+          window.JBAndroid.openWhatsApp(ord.customerMobile || "", msg);
+        } else {
+          window.open("https://wa.me/" + (ord.customerMobile || "").replace(/[^0-9]/g, "") + "?text=" + encodeURIComponent(msg), "_blank");
+        }
+      };
+    });
+
+    // Customers Events
+    const saveCustBtn = document.getElementById("btn-save-cust");
+    if (saveCustBtn) saveCustBtn.onclick = () => {
+      const name = document.getElementById("cust-new-name").value.trim();
+      const mob = document.getElementById("cust-new-mobile").value.trim();
+      const addr = document.getElementById("cust-new-addr").value.trim();
+      if (!name || !mob) { toast("Name and mobile number are required."); return; }
+      const c = { id: "cust-" + Date.now(), name, mobile: mob, address: addr, waOptIn: true, registeredAt: new Date().toISOString() };
+      state.customers.unshift(c);
+      enqueueSync("customer", c.id, "upsert", c);
+      persist();
+      render();
+      toast("Customer saved!");
+    };
+
+    const custSearch = document.getElementById("cust-search");
+    if (custSearch) custSearch.oninput = () => { ui.customerSearch = custSearch.value; render(); };
+
+    document.querySelectorAll("[data-cust-history]").forEach(b => {
+      b.onclick = () => {
+        ui.activeHistoryCustomer = state.customers.find(c => c.id === b.getAttribute("data-cust-history")) || null;
+        render();
+      };
+    });
+
+    // Reports CSV Export
+    const csvBtn = document.getElementById("btn-export-csv");
+    if (csvBtn) csvBtn.onclick = () => {
+      let csv = "OrderNo,InvoiceNo,Date,Customer,Mobile,Stage,Total,Paid,Balance,PaymentStatus\n";
+      state.orders.forEach(o => {
+        csv += [o.orderNumber, o.invoiceNumber, o.orderedAt, '"' + o.customerName + '"', o.customerMobile || "", o.stage, o.totalAmount, o.amountPaid, o.balanceDue, o.paymentStatus].join(",") + "\n";
+      });
+      if (window.JBAndroid && window.JBAndroid.shareText) {
+        window.JBAndroid.shareText("JB Laundry Orders CSV Export", csv);
+      } else {
+        const blob = new Blob([csv], { type: "text/csv" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "jb-laundry-export.csv";
+        a.click();
+      }
+    };
+
+    // Settings Events
+    const saveShopBtn = document.getElementById("btn-save-shop-settings");
+    if (saveShopBtn) saveShopBtn.onclick = () => {
+      state.shop.name = document.getElementById("set-shop-name").value.trim() || state.shop.name;
+      state.shop.currency = document.getElementById("set-currency").value;
+      state.shop.decimals = state.shop.currency === "OMR" ? 3 : 2;
+      state.shop.vatRate = Number(document.getElementById("set-vat").value) || 0;
+      state.shop.paperWidth = Number(document.getElementById("set-paper").value) || 58;
+      state.shop.apiBaseUrl = document.getElementById("set-api-url").value.trim();
+      persist();
+      render();
+      toast("Shop settings updated!");
+    };
+
+    const simExpBtn = document.getElementById("btn-sim-expire");
+    if (simExpBtn) simExpBtn.onclick = () => {
+      state.shop.subscriptionStatus = isReadOnly() ? "active" : "expired_readonly";
+      persist();
+      render();
+    };
+
+    const addCatBtn = document.getElementById("btn-add-catalog");
+    if (addCatBtn) addCatBtn.onclick = () => {
+      const n = document.getElementById("cat-new-name").value.trim();
+      const s = document.getElementById("cat-new-svc").value.trim() || "Washing";
+      const u = document.getElementById("cat-new-unit").value;
+      const r = Number(document.getElementById("cat-new-rate").value) || 0;
+      if (!n || r <= 0) { toast("Enter garment name and rate."); return; }
+      state.catalog.push({ id: Date.now(), en: n, ar: n, svcEn: s, svcAr: s, unit: u, rate: r });
+      persist();
+      render();
+      toast("Added " + n);
+    };
+
+    const logoutBtn = document.getElementById("btn-logout");
+    if (logoutBtn) logoutBtn.onclick = () => { state.currentUser = null; persist(); render(); };
+
+    // Modal Events
+    const closeRec = document.getElementById("btn-close-receipt");
+    const closeBg = document.getElementById("modal-close-bg");
+    if (closeRec) closeRec.onclick = () => { ui.activeReceiptOrder = null; render(); };
+    if (closeBg) closeBg.onclick = () => { ui.activeReceiptOrder = null; render(); };
+
+    const printBtn = document.getElementById("btn-native-print");
+    if (printBtn) printBtn.onclick = () => {
+      const ord = ui.activeReceiptOrder;
+      if (window.JBAndroid && window.JBAndroid.printCurrentView) {
+        window.JBAndroid.printCurrentView(ord ? ord.orderNumber : "JB_Laundry_Receipt");
+      } else {
+        window.print();
+      }
+    };
+
+    const waShareBtn = document.getElementById("btn-wa-share");
+    if (waShareBtn) waShareBtn.onclick = () => {
+      const o = ui.activeReceiptOrder;
+      if (!o) return;
+      const text = "*" + state.shop.name + "*\nOrder No: *" + o.orderNumber + "*\nInvoice: " + o.invoiceNumber +
+        "\nCustomer: " + o.customerName + "\nTotal: *" + fmtMoney(o.totalAmount) + "*\nPaid: " + fmtMoney(o.amountPaid) +
+        "\nBalance Due: *" + fmtMoney(o.balanceDue) + "*\nExpected Ready: " + o.expectedDate.slice(0, 10);
+      if (window.JBAndroid && window.JBAndroid.openWhatsApp) {
+        window.JBAndroid.openWhatsApp(o.customerMobile || "", text);
+      } else {
+        window.open("https://wa.me/?text=" + encodeURIComponent(text), "_blank");
+      }
+    };
+
+    const cancelPay = document.getElementById("btn-cancel-pay");
+    const payBg = document.getElementById("modal-pay-bg");
+    if (cancelPay) cancelPay.onclick = () => { ui.activePaymentOrder = null; render(); };
+    if (payBg) payBg.onclick = () => { ui.activePaymentOrder = null; render(); };
+
+    const confirmPay = document.getElementById("btn-confirm-pay");
+    if (confirmPay) confirmPay.onclick = () => {
+      const ord = ui.activePaymentOrder;
+      if (!ord) return;
+      const amt = Math.min(ord.balanceDue, Math.max(0, roundDec(document.getElementById("collect-amt").value)));
+      const method = document.getElementById("collect-method").value;
+      if (amt <= 0) return;
+      ord.amountPaid = roundDec(ord.amountPaid + amt);
+      ord.balanceDue = Math.max(0, roundDec(ord.totalAmount - ord.amountPaid));
+      ord.paymentStatus = ord.balanceDue <= 0.0001 ? "paid" : "partial";
+      const payRec = { id: "pay-" + Date.now(), orderId: ord.id, type: "payment", method: method, amount: amt, paidAt: new Date().toISOString() };
+      state.payments.unshift(payRec);
+      enqueueSync("payment", payRec.id, "payment", payRec);
+      ui.activePaymentOrder = null;
+      persist();
+      render();
+      toast("Payment recorded!");
+    };
+
+    const closeHist = document.getElementById("btn-close-hist");
+    const histBg = document.getElementById("modal-hist-bg");
+    if (closeHist) closeHist.onclick = () => { ui.activeHistoryCustomer = null; render(); };
+    if (histBg) histBg.onclick = () => { ui.activeHistoryCustomer = null; render(); };
+  }
+
+  // Ensure existing saved state gets default LAN URL if previously blank
+  if (!state.shop.apiBaseUrl) {
+    state.shop.apiBaseUrl = (window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0)
+      ? (window.location.origin + "/api/v1")
+      : "http://192.168.100.81:8080/api/v1";
+  }
+
+  render();
+  tryCloudSync(false);
+  setInterval(function() {
+    if (state.currentUser) tryCloudSync(false);
+  }, 6000);
+})();
+</script>
+</body>
+</html>

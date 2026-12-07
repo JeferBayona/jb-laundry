@@ -1,0 +1,19 @@
+# Private signing keys & environment secrets (NEVER commit to GitHub)
+*.keystore
+*.jks
+.env
+backend/.env
+
+# Local SQLite database files
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Build artifacts & caches (Note: dist/JBLaundry.apk is intentionally tracked so Render serves /download-apk)
+android_apk_build/build/
+__pycache__/
+*.pyc
+backend/vendor/
+mobile_app/build/
+mobile_app/.dart_tool/
