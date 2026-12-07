@@ -352,7 +352,8 @@ def init_db() -> None:
         )
 
         # Seed default demo shop if database is fresh
-        if not db.fetchone("SELECT id FROM shops WHERE phone = ?", ("+639171234567",)):
+        existing_demo = db.fetchone("SELECT id FROM shops WHERE phone = ?", ("+639171234567",))
+        if not existing_demo:
             now = utc_now_iso()
             exp = (utc_now() + timedelta(days=30)).strftime("%Y-%m-%d")
             grace = (utc_now() + timedelta(days=37)).strftime("%Y-%m-%d")
@@ -366,16 +367,6 @@ def init_db() -> None:
             )
             s_id = int(shop_row["id"])
             db.execute(
-                """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
-                   VALUES (?, 'Shop Owner', '09170000001', ?, 'owner', 1, ?)""",
-                (s_id, hash_password("1234"), now),
-            )
-            db.execute(
-                """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
-                   VALUES (?, 'Shop Owner (+63)', '+639171234567', ?, 'owner', 1, ?)""",
-                (s_id, hash_password("1234"), now),
-            )
-            db.execute(
                 """INSERT INTO subscription_payments (shop_id, plan_code, billing_cycle, currency, amount, reference, paid_at)
                    VALUES (?, 'standard', 'monthly', 'PHP', 1199.00, 'SEED-SUB-001', ?)""",
                 (s_id, now),
@@ -384,6 +375,17 @@ def init_db() -> None:
                 """INSERT INTO support_tickets (shop_id, subject, category, status, owner_consent_granted, created_at)
                    VALUES (?, 'Verify 58mm Bluetooth thermal printer alignment', 'printer', 'open', 0, ?)""",
                 (s_id, now),
+            )
+        else:
+            s_id = int(existing_demo["id"])
+
+        now_seed = utc_now_iso()
+        for demo_mob in ("09170000001", "+639171234567"):
+            db.execute(
+                """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                   VALUES (?, 'Shop Owner', ?, ?, 'owner', 1, ?)
+                   ON CONFLICT (shop_id, mobile) DO NOTHING""",
+                (s_id, demo_mob, hash_password("1234"), now_seed),
             )
 
 
