@@ -350,6 +350,9 @@ def init_db() -> None:
                VALUES ('standard', 'Standard Plan', 8.000, 80.000, 1199.00, 11990.00, 5, 1000, 400)
                ON CONFLICT (code) DO NOTHING"""
         )
+        # Normalize any non-PHP currency records to PHP (PhP-only SaaS configuration)
+        db.execute("UPDATE shops SET currency = 'PHP', decimals = 2 WHERE currency != 'PHP'")
+        db.execute("UPDATE subscription_payments SET currency = 'PHP' WHERE currency != 'PHP'")
 
         # Seed default demo shop if database is fresh
         existing_demo = db.fetchone("SELECT id FROM shops WHERE phone = ?", ("+639171234567",))
@@ -426,14 +429,12 @@ def ensure_or_create_shop(
     now = utc_now_iso()
     exp = (utc_now() + timedelta(days=FREE_TRIAL_DAYS)).strftime("%Y-%m-%d")
     grace = (utc_now() + timedelta(days=FREE_TRIAL_DAYS + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
-    dec = 3 if currency == "OMR" else 2
-    vat = 5.0 if currency == "OMR" else 12.0
     inserted = db.fetchone(
         """INSERT INTO shops (phone, name, owner_name, prefix, next_seq, currency, decimals, vat_rate,
            is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
-           VALUES (?, ?, ?, 'JB', 1001, ?, ?, ?, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
+           VALUES (?, ?, ?, 'JB', 1001, 'PHP', 2, 12.0, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
            RETURNING id""",
-        (clean_phone, shop_name, owner_name, currency, dec, vat, plan_code, exp, grace, now),
+        (clean_phone, shop_name, owner_name, plan_code, exp, grace, now),
     )
     return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
 
@@ -556,13 +557,18 @@ def handle_http_request(
             "server_time": utc_now_iso(),
         })
 
+    if method == "GET" and path == "/api/v1/plans":
+        with db_session() as db:
+            plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
+        return json_resp(200, {"ok": True, "currency": "PHP", "plans": plans})
+
     # ---------------- SHOP CLOUD REGISTRATION & LOGIN ----------------
     if method == "POST" and path == "/api/v1/auth/register-shop":
         shop_name = (body.get("shop_name") or "").strip()
         owner_name = (body.get("owner_name") or "Shop Owner").strip()
         mobile = (body.get("mobile") or "").strip()
         password = (body.get("password") or "").strip()
-        currency = (body.get("currency_code") or "PHP").strip().upper()
+        currency = "PHP"
         if not shop_name or not mobile or len(password) < 4:
             return json_resp(422, {"ok": False, "message": "Shop name, mobile number, and password (min 4 chars) are required."})
 
@@ -675,17 +681,19 @@ def handle_http_request(
             } for r in orders_raw]
             payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
+            plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
 
         return json_resp(200, {
             "ok": True,
             "server_time": utc_now_iso(),
+            "plans": plans,
             "shop": {
                 "name": shop["name"],
                 "phone": shop["phone"],
                 "prefix": shop["prefix"],
                 "nextSeq": shop["next_seq"],
-                "currency": shop["currency"],
-                "decimals": shop["decimals"],
+                "currency": "PHP",
+                "decimals": 2,
                 "vatRate": shop["vat_rate"],
                 "subscriptionPlan": shop["plan_code"].capitalize(),
                 "subscriptionStatus": shop["subscription_status"],
@@ -887,8 +895,8 @@ def handle_http_request(
                     d["aggregate_sales"] = round(float(sales_sum), 3)
                     shops.append(d)
 
-                plans = db.fetchall("SELECT * FROM plans ORDER BY monthly_omr ASC")
-                revenue = db.fetchall("SELECT currency, COUNT(*) as payments_count, SUM(amount) as total_revenue FROM subscription_payments GROUP BY currency")
+                plans = db.fetchall("SELECT * FROM plans ORDER BY monthly_php ASC")
+                revenue = db.fetchall("SELECT 'PHP' as currency, COUNT(*) as payments_count, COALESCE(SUM(amount), 0) as total_revenue FROM subscription_payments")
                 notifs = db.fetchall("SELECT n.*, s.name as shop_name FROM notifications n JOIN shops s ON s.id = n.shop_id ORDER BY n.created_at DESC LIMIT 30")
                 tickets = db.fetchall("SELECT t.*, s.name as shop_name FROM support_tickets t JOIN shops s ON s.id = t.shop_id ORDER BY t.id DESC")
                 audits = db.fetchall("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 25")
@@ -904,12 +912,42 @@ def handle_http_request(
                 "audit_logs": audits,
             })
 
+        if method == "POST" and path == "/api/v1/admin/update-plan":
+            code = (body.get("code") or "").strip().lower()
+            name = (body.get("name") or "").strip()
+            monthly_php = max(0.0, float(body.get("monthly_php", 0)))
+            annual_php = max(0.0, float(body.get("annual_php", 0)))
+            max_employees = max(1, int(body.get("max_employees", 2)))
+            whatsapp_quota = max(0, int(body.get("whatsapp_quota", 250)))
+            sms_quota = max(0, int(body.get("sms_quota", 100)))
+            if not code or not name:
+                return json_resp(422, {"ok": False, "message": "Package code and name are required."})
+
+            with db_session() as db:
+                db.execute(
+                    """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
+                       VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?)
+                       ON CONFLICT (code) DO UPDATE SET
+                         name = EXCLUDED.name,
+                         monthly_php = EXCLUDED.monthly_php,
+                         annual_php = EXCLUDED.annual_php,
+                         max_employees = EXCLUDED.max_employees,
+                         whatsapp_quota = EXCLUDED.whatsapp_quota,
+                         sms_quota = EXCLUDED.sms_quota""",
+                    (code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota),
+                )
+                db.execute(
+                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (NULL, 'platform_admin', 'admin.plan_updated', ?, ?)",
+                    (f"{name} ({code}): Monthly=PHP {monthly_php:.2f}, Annual=PHP {annual_php:.2f}", utc_now_iso()),
+                )
+            return json_resp(200, {"ok": True})
+
         if method == "POST" and path == "/api/v1/admin/register-shop":
             name = (body.get("name") or "").strip()
             owner_name = (body.get("owner_name") or "Shop Owner").strip()
             phone = (body.get("phone") or "").strip()
             pin = (body.get("password") or "1234").strip()
-            currency = (body.get("currency") or "PHP").strip().upper()
+            currency = "PHP"
             plan_code = (body.get("plan_code") or "starter").strip().lower()
             if not name or not phone:
                 return json_resp(422, {"ok": False, "message": "Shop name and phone are required."})
@@ -945,15 +983,15 @@ def handle_http_request(
                     days = 365 if cycle == "annual" else 30
                     new_exp = (utc_now() + timedelta(days=days)).strftime("%Y-%m-%d")
                     new_grace = (utc_now() + timedelta(days=days + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
-                    plan = db.fetchone("SELECT * FROM plans WHERE code = ?", (s["plan_code"],)) or {"monthly_php": 699.0, "annual_php": 6990.0, "monthly_omr": 5.0, "annual_omr": 50.0}
-                    amt = (plan["annual_omr"] if cycle == "annual" else plan["monthly_omr"]) if s["currency"] == "OMR" else (plan["annual_php"] if cycle == "annual" else plan["monthly_php"])
+                    plan = db.fetchone("SELECT * FROM plans WHERE code = ?", (s["plan_code"],)) or {"monthly_php": 699.0, "annual_php": 6990.0}
+                    amt = float(plan["annual_php"] if cycle == "annual" else plan["monthly_php"])
                     db.execute(
-                        "UPDATE shops SET subscription_status = 'active', billing_cycle = ?, expires_at = ?, grace_ends_at = ?, is_active = 1 WHERE id = ?",
+                        "UPDATE shops SET subscription_status = 'active', billing_cycle = ?, expires_at = ?, grace_ends_at = ?, currency = 'PHP', decimals = 2, is_active = 1 WHERE id = ?",
                         (cycle, new_exp, new_grace, shop_id),
                     )
                     db.execute(
-                        "INSERT INTO subscription_payments (shop_id, plan_code, billing_cycle, currency, amount, reference, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (shop_id, s["plan_code"], cycle, s["currency"], amt, f"SUB-{int(time.time())}", now),
+                        "INSERT INTO subscription_payments (shop_id, plan_code, billing_cycle, currency, amount, reference, paid_at) VALUES (?, ?, ?, 'PHP', ?, ?, ?)",
+                        (shop_id, s["plan_code"], cycle, amt, f"SUB-{int(time.time())}", now),
                     )
                 db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', ?, ?, ?)", (shop_id, f"shop.{action}", s["name"], now))
             return json_resp(200, {"ok": True})
@@ -1068,14 +1106,36 @@ function setTab(t) {
   renderRoot();
 }
 
-async function fetchOverview() {
+async function fetchOverview(forceRender) {
   if (!adminToken) { renderRoot(); return; }
   try {
     const res = await fetch('/api/v1/admin/overview', { headers: authHeaders() });
     if (res.status === 401) { adminLogout(); return; }
     lastData = await res.json();
-    renderRoot();
+    const activeTag = document.activeElement ? document.activeElement.tagName : '';
+    if (forceRender || (activeTag !== 'INPUT' && activeTag !== 'SELECT' && activeTag !== 'TEXTAREA')) {
+      renderRoot();
+    }
   } catch (e) {}
+}
+
+async function savePlan(code) {
+  const payload = {
+    code: code,
+    name: document.getElementById('pl-name-' + code).value,
+    monthly_php: Number(document.getElementById('pl-mo-' + code).value) || 0,
+    annual_php: Number(document.getElementById('pl-yr-' + code).value) || 0,
+    max_employees: Number(document.getElementById('pl-emp-' + code).value) || 1,
+    whatsapp_quota: Number(document.getElementById('pl-wa-' + code).value) || 0,
+    sms_quota: Number(document.getElementById('pl-sms-' + code).value) || 0
+  };
+  const res = await fetch('/api/v1/admin/update-plan', {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    alert('Saved ' + payload.name + ': ₱' + payload.monthly_php.toFixed(2) + '/mo · ₱' + payload.annual_php.toFixed(2) + '/yr');
+    fetchOverview(true);
+  }
 }
 
 async function shopAction(shopId, action) {
@@ -1083,7 +1143,7 @@ async function shopAction(shopId, action) {
     method: 'POST', headers: authHeaders(),
     body: JSON.stringify({ shop_id: shopId, action: action })
   });
-  fetchOverview();
+  fetchOverview(true);
 }
 
 async function registerShop(ev) {
@@ -1093,7 +1153,7 @@ async function registerShop(ev) {
     owner_name: document.getElementById('ns-owner').value,
     phone: document.getElementById('ns-phone').value,
     password: document.getElementById('ns-pin').value,
-    currency: document.getElementById('ns-cur').value,
+    currency: 'PHP',
     plan_code: document.getElementById('ns-plan').value
   };
   const res = await fetch('/api/v1/admin/register-shop', {
@@ -1101,7 +1161,7 @@ async function registerShop(ev) {
   });
   if (res.ok) {
     alert('Shop onboarded! Give the shop owner Mobile: ' + payload.phone + ' and PIN/Password: ' + payload.password);
-    fetchOverview();
+    fetchOverview(true);
   }
 }
 
@@ -1174,16 +1234,16 @@ function renderRoot() {
           <div class="card"><div class="kpi-lbl">WhatsApp / SMS Logs</div><div class="kpi-num" style="color:#7C3AED">${d.notifications.length}</div></div>
         </div>
         <div class="card">
-          <h3 style="margin-top:0">Subscription Revenue by Currency</h3>
+          <h3 style="margin-top:0">Subscription Revenue (PhP ₱)</h3>
           <table>
-            <thead><tr><th>Currency</th><th>Payments</th><th>Total Subscription Revenue</th></tr></thead>
-            <tbody>${d.revenue.map(r => `<tr><td><b>${r.currency}</b></td><td>${r.payments_count}</td><td><b>${Number(r.total_revenue).toFixed(r.currency==='OMR'?3:2)}</b></td></tr>`).join('')}</tbody>
+            <thead><tr><th>Currency</th><th>Subscription Payments</th><th>Total Revenue</th></tr></thead>
+            <tbody>${d.revenue.map(r => `<tr><td><b>PhP (₱)</b></td><td>${r.payments_count}</td><td><b>₱${Number(r.total_revenue).toFixed(2)}</b></td></tr>`).join('')}</tbody>
           </table>
         </div>
         <div class="card">
           <h3 style="margin-top:0">Subscribed Laundry Businesses</h3>
           <table>
-            <thead><tr><th>Shop & Owner</th><th>Login Mobile</th><th>Plan & Status</th><th>Expires (+7d Grace)</th><th>Orders</th><th>Subscription Control</th></tr></thead>
+            <thead><tr><th>Shop & Owner</th><th>Login Mobile</th><th>Plan & Status</th><th>Expires (+7d Grace)</th><th>Orders & Sales</th><th>Subscription Control</th></tr></thead>
             <tbody>
               ${d.shops.map(s => `
                 <tr>
@@ -1194,7 +1254,7 @@ function renderRoot() {
                     ${!s.is_active ? '<span class="badge bg-rose">SUSPENDED</span>' : ''}
                   </td>
                   <td>${s.expires_at}</td>
-                  <td><b>${s.orders_count}</b> (${s.currency} ${s.aggregate_sales})</td>
+                  <td><b>${s.orders_count}</b> (₱${Number(s.aggregate_sales).toFixed(2)})</td>
                   <td>
                     <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_monthly')">+1 Mo</button>
                     <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_annual')">+1 Yr</button>
@@ -1209,25 +1269,35 @@ function renderRoot() {
       `;
     } else if (currentTab === 'shops') {
       content = `
-        <h1 style="margin:0 0 16px">Onboard New Customer Shop & Manage Packages</h1>
+        <h1 style="margin:0 0 16px">Onboard New Customer Shop & Edit Subscription Costs (PhP ₱)</h1>
         <div class="card">
-          <h3 style="margin-top:0">Register & Activate New Laundry Business</h3>
+          <h3 style="margin-top:0">Register & Activate New Laundry Business (PhP ₱)</h3>
           <form onsubmit="registerShop(event)" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
             <input id="ns-name" placeholder="Shop Name (e.g. JB CleanWash)" required>
             <input id="ns-owner" placeholder="Owner Full Name" required>
-            <input id="ns-phone" placeholder="Login Mobile (+639... / +968...)" required>
+            <input id="ns-phone" placeholder="Login Mobile (e.g. 0917...)" required>
             <input id="ns-pin" placeholder="Initial Password / PIN" value="1234" required>
-            <select id="ns-cur"><option value="PHP">PHP (₱)</option><option value="OMR">OMR (3 dec)</option><option value="USD">USD ($)</option><option value="AED">AED</option><option value="SAR">SAR</option></select>
-            <select id="ns-plan"><option value="starter">Starter Plan</option><option value="standard">Standard Plan</option></select>
+            <select id="ns-plan">${d.plans.map(p => `<option value="${p.code}">${p.name} (₱${p.monthly_php.toFixed(2)}/mo)</option>`).join('')}</select>
             <button class="btn btn-primary" type="submit" style="padding:10px">＋ Create Shop Account</button>
           </form>
         </div>
         <div class="card">
-          <h3 style="margin-top:0">Subscription Packages</h3>
+          <h3 style="margin-top:0">Edit Subscription Package Pricing & Limits (PhP ₱)</h3>
+          <p style="margin:0 0 14px;font-size:12px;color:#64748B">Changes saved here update your Neon PostgreSQL database immediately and sync automatically to all Android phones.</p>
           <table>
-            <thead><tr><th>Package</th><th>Monthly (OMR / PHP)</th><th>Annual (OMR / PHP)</th><th>Max Staff</th><th>WhatsApp / SMS Quota</th></tr></thead>
+            <thead><tr><th>Package Name</th><th>Monthly Cost (PhP ₱)</th><th>Annual Cost (PhP ₱)</th><th>Max Staff</th><th>WhatsApp / Mo</th><th>SMS / Mo</th><th>Action</th></tr></thead>
             <tbody>
-              ${d.plans.map(p => `<tr><td><b>${p.name}</b></td><td>OMR ${p.monthly_omr.toFixed(3)} / ₱${p.monthly_php.toFixed(2)}</td><td>OMR ${p.annual_omr.toFixed(3)} / ₱${p.annual_php.toFixed(2)}</td><td>${p.max_employees}</td><td>${p.whatsapp_quota} WA / ${p.sms_quota} SMS</td></tr>`).join('')}
+              ${d.plans.map(p => `
+                <tr>
+                  <td><input id="pl-name-${p.code}" value="${p.name}" style="width:145px;font-weight:700"></td>
+                  <td>₱ <input id="pl-mo-${p.code}" type="number" step="0.01" value="${p.monthly_php}" style="width:95px"></td>
+                  <td>₱ <input id="pl-yr-${p.code}" type="number" step="0.01" value="${p.annual_php}" style="width:105px"></td>
+                  <td><input id="pl-emp-${p.code}" type="number" value="${p.max_employees}" style="width:65px"></td>
+                  <td><input id="pl-wa-${p.code}" type="number" value="${p.whatsapp_quota}" style="width:75px"></td>
+                  <td><input id="pl-sms-${p.code}" type="number" value="${p.sms_quota}" style="width:75px"></td>
+                  <td><button class="btn btn-green" onclick="savePlan('${p.code}')">💾 Save Price</button></td>
+                </tr>
+              `).join('')}
             </tbody>
           </table>
         </div>

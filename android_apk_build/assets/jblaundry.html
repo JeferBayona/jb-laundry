@@ -279,6 +279,10 @@
       customers: [
         { id: "cust-1", name: "Maria Clara", mobile: "+639181234567", altMobile: "", address: "Unit 4B Maple Residences", waOptIn: true, registeredAt: new Date().toISOString() }
       ],
+      plans: [
+        { code: "starter", name: "Starter Plan", monthly_php: 699.00, annual_php: 6990.00 },
+        { code: "standard", name: "Standard Plan", monthly_php: 1199.00, annual_php: 11990.00 }
+      ],
       orders: [],
       payments: [],
       notifications: [],
@@ -364,15 +368,11 @@
   }
 
   function fmtMoney(amount) {
-    const dec = state.shop.currency === "OMR" ? 3 : (state.shop.decimals || 2);
-    const sym = state.shop.currency === "PHP" ? "₱" : (state.shop.currency === "USD" ? "$" : state.shop.currency);
-    return sym + " " + Number(amount || 0).toFixed(dec);
+    return "₱ " + Number(amount || 0).toFixed(2);
   }
 
   function roundDec(val) {
-    const dec = state.shop.currency === "OMR" ? 3 : 2;
-    const f = Math.pow(10, dec);
-    return Math.round((Number(val) || 0) * f) / f;
+    return Math.round((Number(val) || 0) * 100) / 100;
   }
 
   function canRole(action) {
@@ -541,7 +541,18 @@
         const pull = await pullRes.json();
         if (!cloudConnected) { cloudConnected = true; changed = true; }
 
+        if (Array.isArray(pull.plans) && pull.plans.length > 0) {
+          const prevPlans = JSON.stringify(state.plans || []);
+          const nextPlans = JSON.stringify(pull.plans);
+          if (prevPlans !== nextPlans) {
+            state.plans = pull.plans;
+            changed = true;
+          }
+        }
+
         if (pull.shop) {
+          state.shop.currency = "PHP";
+          state.shop.decimals = 2;
           if (pull.shop.expiresAt && pull.shop.expiresAt !== state.shop.expiresAt) {
             state.shop.expiresAt = pull.shop.expiresAt;
             changed = true;
@@ -697,7 +708,7 @@
       '<div class="topbar">' +
         '<div>' +
           '<div class="topbar-title">' + escapeHtml(state.shop.name) + '</div>' +
-          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · ' + state.shop.currency + '</div>' +
+          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · PhP (₱)</div>' +
         '</div>' +
         '<div class="row">' +
           '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now">' +
@@ -742,17 +753,8 @@
           ) : (
             '<div class="field"><label>Laundry Shop Name</label><input class="input" id="reg-shop" placeholder="e.g. JB FreshSpin Laundry"></div>' +
             '<div class="field"><label>Owner Full Name</label><input class="input" id="reg-owner" placeholder="Owner Name"></div>' +
-            '<div class="field"><label>Mobile Number</label><input class="input" id="reg-mobile" type="tel" placeholder="+63917... or +968..."></div>' +
+            '<div class="field"><label>Mobile Number</label><input class="input" id="reg-mobile" type="tel" placeholder="e.g. 09171234567"></div>' +
             '<div class="field"><label>PIN / Password</label><input class="input" id="reg-pin" type="password" value="1234"></div>' +
-            '<div class="field"><label>Currency</label>' +
-              '<select class="input" id="reg-currency">' +
-                '<option value="PHP">PHP (₱ — Philippine Peso)</option>' +
-                '<option value="OMR">OMR (Omani Rial — 3 Decimals)</option>' +
-                '<option value="USD">USD ($ — US Dollar)</option>' +
-                '<option value="AED">AED (UAE Dirham)</option>' +
-                '<option value="SAR">SAR (Saudi Riyal)</option>' +
-              '</select>' +
-            '</div>' +
             '<button class="btn btn-green" id="btn-do-reg">' + escapeHtml(t("registerShop")) + '</button>' +
             '<button class="btn btn-outline" id="btn-switch-login" style="margin-top:8px">Back to Sign In</button>'
           )) +
@@ -867,7 +869,7 @@
           '<div class="row" style="margin-top:12px">' +
             '<input class="input" id="pos-discount" type="number" step="0.5" placeholder="Discount" value="' + (ui.discountVal || "") + '">' +
             '<select class="input" id="pos-discount-type" style="width:110px">' +
-              '<option value="fixed" ' + (ui.discountType === "fixed" ? "selected" : "") + '>' + state.shop.currency + '</option>' +
+              '<option value="fixed" ' + (ui.discountType === "fixed" ? "selected" : "") + '>PhP (₱)</option>' +
               '<option value="percentage" ' + (ui.discountType === "percentage" ? "selected" : "") + '>%</option>' +
             '</select>' +
           '</div>' +
@@ -1069,16 +1071,14 @@
 
   function renderSettings() {
     const isOwner = canRole("settings_admin");
+    const planSummary = (state.plans && state.plans.length > 0)
+      ? state.plans.map(p => p.name + ": ₱" + Number(p.monthly_php || 0).toFixed(2) + "/mo (₱" + Number(p.annual_php || 0).toFixed(2) + "/yr)").join(" · ")
+      : "Starter: ₱699.00/mo · Standard: ₱1,199.00/mo";
     return (
       '<div class="card">' +
-        '<strong>Shop Configuration & Thermal Printer</strong>' +
+        '<strong>Shop Configuration & Thermal Printer (PhP ₱)</strong>' +
         '<div class="field" style="margin-top:10px"><label>Shop Name</label><input class="input" id="set-shop-name" value="' + escapeHtml(state.shop.name) + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
         '<div class="row">' +
-          '<div class="field" style="flex:1"><label>Currency</label>' +
-            '<select class="input" id="set-currency" ' + (!isOwner ? 'disabled' : '') + '>' +
-              ['PHP', 'OMR', 'USD', 'AED', 'SAR'].map(c => '<option value="' + c + '" ' + (state.shop.currency === c ? 'selected' : '') + '>' + c + '</option>').join("") +
-            '</select>' +
-          '</div>' +
           '<div class="field" style="flex:1"><label>VAT Rate (%)</label><input class="input" id="set-vat" type="number" step="0.5" value="' + state.shop.vatRate + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
           '<div class="field" style="flex:1"><label>Receipt Paper</label>' +
             '<select class="input" id="set-paper" ' + (!isOwner ? 'disabled' : '') + '>' +
@@ -1093,9 +1093,9 @@
         (isOwner ? '<button class="btn btn-primary btn-sm" id="btn-save-shop-settings">Save Shop Settings</button>' : '') +
       '</div>' +
       '<div class="card">' +
-        '<strong>JB Laundry SaaS Subscription</strong>' +
+        '<strong>JB Laundry SaaS Subscription (PhP ₱)</strong>' +
         '<div style="font-size:13px;margin:6px 0">Current Plan: <b>' + escapeHtml(state.shop.subscriptionPlan) + '</b> · Status: <b>' + escapeHtml(state.shop.subscriptionStatus.toUpperCase()) + '</b>' + (state.shop.expiresAt ? ' · Expires: <b>' + escapeHtml(state.shop.expiresAt) + '</b>' : '') + '</div>' +
-        '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">Starter: OMR 5/mo (PHP 699/mo) · Standard: OMR 8/mo (PHP 1,199/mo)</div>' +
+        '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">' + escapeHtml(planSummary) + '</div>' +
         (isOwner && !JB_BUILD_CONFIG.productionSaasMode ? (
           '<div class="chips">' +
             '<button class="btn btn-outline btn-sm" id="btn-sim-expire">' + (isReadOnly() ? '✓ Renew / Reactivate Subscription' : 'Simulate Subscription Expiry (Read-Only Test)') + '</button>' +
@@ -1301,7 +1301,7 @@
       const oName = document.getElementById("reg-owner").value.trim();
       const mob = document.getElementById("reg-mobile").value.trim();
       const pin = document.getElementById("reg-pin").value.trim() || "1234";
-      const cur = document.getElementById("reg-currency").value;
+      const cur = "PHP";
       if (!sName || !oName || !mob) { toast("Please fill shop name, owner, and mobile."); return; }
 
       const base = (JB_BUILD_CONFIG.productionSaasMode ? JB_BUILD_CONFIG.lockedCloudApiUrl : state.shop.apiBaseUrl || "").replace(/\/$/, "");
@@ -1310,7 +1310,7 @@
           const res = await fetch(base + "/auth/register-shop", {
             method: "POST",
             headers: { "Content-Type": "application/json", "Accept": "application/json" },
-            body: JSON.stringify({ shop_name: sName, owner_name: oName, mobile: mob, password: pin, currency_code: cur })
+            body: JSON.stringify({ shop_name: sName, owner_name: oName, mobile: mob, password: pin, currency_code: "PHP" })
           });
           const data = await res.json();
           if (res.ok && data.ok) {
@@ -1319,7 +1319,7 @@
             state.payments = [];
             state.notifications = [];
             state.syncQueue = [];
-            Object.assign(state.shop, data.shop, { authToken: data.token, apiBaseUrl: base, decimals: cur === "OMR" ? 3 : 2 });
+            Object.assign(state.shop, data.shop, { authToken: data.token, apiBaseUrl: base, currency: "PHP", decimals: 2 });
             const owner = { id: data.user.id, name: oName, mobile: mob, pin: pin, role: "owner", active: true };
             state.employees = [owner];
             state.currentUser = owner;
@@ -1343,8 +1343,8 @@
       state.shop.name = sName;
       state.shop.phone = mob;
       state.shop.currency = cur;
-      state.shop.decimals = cur === "OMR" ? 3 : 2;
-      state.shop.vatRate = cur === "OMR" ? 5.0 : 12.0;
+      state.shop.decimals = 2;
+      state.shop.vatRate = 12.0;
       const owner = { id: Date.now(), name: oName, mobile: mob, pin: pin, role: "owner", active: true };
       state.employees.unshift(owner);
       state.currentUser = owner;
@@ -1610,8 +1610,8 @@
     const saveShopBtn = document.getElementById("btn-save-shop-settings");
     if (saveShopBtn) saveShopBtn.onclick = () => {
       state.shop.name = document.getElementById("set-shop-name").value.trim() || state.shop.name;
-      state.shop.currency = document.getElementById("set-currency").value;
-      state.shop.decimals = state.shop.currency === "OMR" ? 3 : 2;
+      state.shop.currency = "PHP";
+      state.shop.decimals = 2;
       state.shop.vatRate = Number(document.getElementById("set-vat").value) || 0;
       state.shop.paperWidth = Number(document.getElementById("set-paper").value) || 58;
       state.shop.apiBaseUrl = document.getElementById("set-api-url").value.trim();
