@@ -291,6 +291,8 @@
     selectedCustomerId: "",
     walkInName: "",
     walkInMobile: "",
+    notifyChannel: "sms",
+    autoOpenSmsOnSave: true,
     discountType: "fixed",
     discountVal: 0,
     paymentMode: "full",
@@ -417,11 +419,21 @@
       order.orderNumber + "\n\nPlease contact " + state.shop.name + " for details.";
   }
 
-  function recordNotification(order, eventType, manual) {
+  function openSmsComposer(phone, text) {
+    const cleanPhone = (phone || "").replace(/[^0-9+]/g, "");
+    if (window.JBAndroid && window.JBAndroid.openSms) {
+      window.JBAndroid.openSms(cleanPhone, text);
+    } else {
+      window.location.href = "sms:" + cleanPhone + "?body=" + encodeURIComponent(text);
+    }
+  }
+
+  function recordNotification(order, eventType, manual, explicitChannel) {
     if (!order.customerMobile) return;
     const msg = buildWhatsAppTemplate(eventType, order);
-    const channel = state.shop.whatsappEnabled ? "whatsapp" : (state.shop.smsFallbackEnabled ? "sms" : null);
-    if (!channel) return;
+    const chosen = explicitChannel || order.notifyChannel || "sms";
+    if (chosen === "none") return;
+    const channel = chosen === "sms" ? "sms" : (state.shop.whatsappEnabled ? "whatsapp" : "sms");
     const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
     state.notifications.unshift({
       id: "notif-" + Date.now() + "-" + Math.floor(Math.random() * 999),
@@ -430,7 +442,6 @@
       channel: channel,
       eventType: eventType,
       message: msg,
-      // Module 06 requirement: distinguish 'submitted' vs 'delivered'
       status: online ? "submitted" : "queued_offline",
       manual: !!manual,
       createdAt: new Date().toISOString()
@@ -786,19 +797,37 @@
       '<div class="pos-layout">' +
         '<div>' +
           '<div class="card">' +
-            '<div class="row-between" style="margin-bottom:8px">' +
-              '<strong>1. Customer</strong>' +
-              '<select class="input" id="pos-cust-select" style="max-width:230px;min-height:40px;padding:6px 10px">' +
+            '<div class="row-between" style="margin-bottom:10px">' +
+              '<strong>1. Customer & SMS Notification</strong>' +
+              '<select class="input" id="pos-cust-select" style="max-width:220px;min-height:40px;padding:6px 10px">' +
                 '<option value="">' + escapeHtml(t("walkIn")) + '</option>' +
                 state.customers.map(c => '<option value="' + c.id + '" ' + (ui.selectedCustomerId === c.id ? 'selected' : '') + '>' + escapeHtml(c.name + ' (' + c.mobile + ')') + '</option>').join("") +
               '</select>' +
             '</div>' +
             (!selectedCust ? (
-              '<div class="row">' +
-                '<input class="input" id="pos-walkin-name" placeholder="Walk-in Name (Optional)" value="' + escapeHtml(ui.walkInName) + '">' +
-                '<input class="input" id="pos-walkin-mobile" type="tel" placeholder="WhatsApp Mobile (Optional)" value="' + escapeHtml(ui.walkInMobile) + '">' +
+              '<div>' +
+                '<div class="field"><label>Walk-in Customer Name (Optional)</label>' +
+                  '<input class="input" id="pos-walkin-name" placeholder="e.g. Walk-in / Juan Dela Cruz" value="' + escapeHtml(ui.walkInName) + '">' +
+                '</div>' +
+                '<div class="field"><label>Walk-in Mobile Number for SMS (Optional)</label>' +
+                  '<input class="input" id="pos-walkin-mobile" type="tel" placeholder="e.g. 09171234567 (for SMS receipt & ready alert)" value="' + escapeHtml(ui.walkInMobile) + '">' +
+                '</div>' +
               '</div>'
-            ) : '<div style="font-size:13px;color:var(--green);font-weight:700">✓ ' + escapeHtml(selectedCust.name + " · " + selectedCust.mobile) + '</div>') +
+            ) : '<div style="font-size:13px;color:var(--green);font-weight:700;margin-bottom:8px">✓ ' + escapeHtml(selectedCust.name + " · " + selectedCust.mobile) + '</div>') +
+            '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:10px;margin-top:4px">' +
+              '<div style="font-size:12px;font-weight:700;color:var(--slate-700);margin-bottom:6px">Notification Option:</div>' +
+              '<div class="chips" style="margin:0">' +
+                '<button type="button" class="chip ' + (ui.notifyChannel === "sms" ? "active" : "") + '" data-notify-chan="sms">📩 Send SMS</button>' +
+                '<button type="button" class="chip ' + (ui.notifyChannel === "whatsapp" ? "active" : "") + '" data-notify-chan="whatsapp">💬 WhatsApp</button>' +
+                '<button type="button" class="chip ' + (ui.notifyChannel === "none" ? "active" : "") + '" data-notify-chan="none">🔕 None</button>' +
+              '</div>' +
+              (ui.notifyChannel === "sms" ? (
+                '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--slate-700);margin-top:8px;cursor:pointer">' +
+                  '<input type="checkbox" id="pos-auto-sms" ' + (ui.autoOpenSmsOnSave ? 'checked' : '') + ' style="width:17px;height:17px">' +
+                  '<span>Auto-send SMS receipt when order is saved (if mobile number is entered)</span>' +
+                '</label>'
+              ) : '') +
+            '</div>' +
           '</div>' +
           '<div class="garment-grid">' +
             state.catalog.map(item => {
@@ -933,8 +962,9 @@
                     ? '<button class="btn btn-outline btn-sm" data-pay-order="' + o.id + '">💳 Collect Balance</button>'
                     : '') +
                   '<button class="btn btn-outline btn-sm" data-view-receipt="' + o.id + '">🧾 Receipt / Print</button>' +
+                  '<button class="btn btn-outline btn-sm" data-sms-ready="' + o.id + '">📩 SMS Notify</button>' +
                   (o.customerMobile
-                    ? '<button class="btn btn-outline btn-sm" data-wa-ready="' + o.id + '">💬 WhatsApp Notify</button>'
+                    ? '<button class="btn btn-outline btn-sm" data-wa-ready="' + o.id + '">💬 WhatsApp</button>'
                     : '') +
                 '</div>' +
               '</div>'
@@ -1146,7 +1176,13 @@
             '<div style="text-align:center;margin-top:10px">' + renderQrSvg(order.orderNumber) + '<div style="font-size:10px">' + escapeHtml(order.orderNumber) + '</div></div>' +
             '<div style="text-align:center;font-size:10px;margin-top:6px">Thank you for choosing ' + escapeHtml(state.shop.name) + '!</div>' +
           '</div>' +
+          (!order.customerMobile ? (
+            '<div class="field" style="margin-top:8px"><label>Walk-in Mobile Number for SMS</label>' +
+              '<input class="input" id="receipt-sms-mobile" type="tel" placeholder="Enter mobile (e.g. 09171234567) to send SMS">' +
+            '</div>'
+          ) : '') +
           '<button class="btn btn-primary" id="btn-native-print">🖨️ Print Thermal / Save PDF</button>' +
+          '<button class="btn btn-green" id="btn-sms-share" style="margin-top:8px;background:#0284C7">📩 Send SMS Receipt' + (order.customerMobile ? ' (' + escapeHtml(order.customerMobile) + ')' : '') + '</button>' +
           '<button class="btn btn-green" id="btn-wa-share" style="margin-top:8px">💬 Share Invoice on WhatsApp</button>' +
         '</div>' +
       '</div>'
@@ -1347,6 +1383,12 @@
     const wMob = document.getElementById("pos-walkin-mobile");
     if (wMob) wMob.oninput = () => { ui.walkInMobile = wMob.value; };
 
+    document.querySelectorAll("[data-notify-chan]").forEach(b => {
+      b.onclick = () => { ui.notifyChannel = b.getAttribute("data-notify-chan"); render(); };
+    });
+    const autoSmsChk = document.getElementById("pos-auto-sms");
+    if (autoSmsChk) autoSmsChk.onchange = () => { ui.autoOpenSmsOnSave = autoSmsChk.checked; };
+
     document.querySelectorAll("[data-add-garment]").forEach(btn => {
       btn.onclick = () => {
         const id = Number(btn.getAttribute("data-add-garment"));
@@ -1434,6 +1476,7 @@
         customerId: cust ? cust.id : null,
         customerName: cust ? cust.name : (ui.walkInName.trim() || "Walk-in Customer"),
         customerMobile: cust ? cust.mobile : ui.walkInMobile.trim(),
+        notifyChannel: ui.notifyChannel,
         items: calc.lines,
         garments: calc.garments,
         subtotal: calc.subtotal,
@@ -1461,9 +1504,10 @@
           paidAt: now.toISOString()
         });
       }
-      recordNotification(order, "order_received", false);
+      recordNotification(order, "order_received", false, ui.notifyChannel);
       enqueueSync("order", order.id, "create", order);
 
+      const shouldLaunchSms = (ui.notifyChannel === "sms" && ui.autoOpenSmsOnSave && order.customerMobile);
       ui.cart = [];
       ui.discountVal = 0;
       ui.partialPaid = 0;
@@ -1473,6 +1517,17 @@
       ui.activeReceiptOrder = order;
       persist();
       render();
+
+      if (shouldLaunchSms) {
+        const smsText = state.shop.name + "\nOrder No: " + order.orderNumber +
+          "\nCustomer: " + order.customerName +
+          "\nTotal: " + fmtMoney(order.totalAmount) +
+          "\nPaid: " + fmtMoney(order.amountPaid) +
+          "\nBalance: " + fmtMoney(order.balanceDue) +
+          "\nReady: " + order.expectedDate.slice(0, 10) +
+          "\nThank you!";
+        openSmsComposer(order.customerMobile, smsText);
+      }
     };
 
     // Orders & Tracking Events
@@ -1511,6 +1566,25 @@
       b.onclick = () => {
         ui.activePaymentOrder = state.orders.find(o => o.id === b.getAttribute("data-pay-order")) || null;
         render();
+      };
+    });
+
+    document.querySelectorAll("[data-sms-ready]").forEach(b => {
+      b.onclick = () => {
+        const ord = state.orders.find(o => o.id === b.getAttribute("data-sms-ready"));
+        if (!ord) return;
+        let targetMob = ord.customerMobile || "";
+        if (!targetMob) {
+          const entered = prompt("Enter Walk-in Customer Mobile Number for SMS:", "09");
+          if (!entered || !entered.trim()) return;
+          targetMob = entered.trim();
+          ord.customerMobile = targetMob;
+        }
+        const evType = ord.stage === "ready" ? "order_ready" : (ord.balanceDue > 0 ? "payment_reminder" : "order_received");
+        const msg = buildWhatsAppTemplate(evType, ord);
+        recordNotification(ord, evType, true, "sms");
+        persist();
+        openSmsComposer(targetMob, msg);
       };
     });
 
@@ -1624,6 +1698,30 @@
       } else {
         window.print();
       }
+    };
+
+    const smsShareBtn = document.getElementById("btn-sms-share");
+    if (smsShareBtn) smsShareBtn.onclick = () => {
+      const o = ui.activeReceiptOrder;
+      if (!o) return;
+      let targetMob = o.customerMobile || "";
+      const inlineInp = document.getElementById("receipt-sms-mobile");
+      if (!targetMob && inlineInp && inlineInp.value.trim()) {
+        targetMob = inlineInp.value.trim();
+        o.customerMobile = targetMob;
+        persist();
+      }
+      if (!targetMob) {
+        toast("Please enter the customer's mobile number above first.");
+        if (inlineInp) inlineInp.focus();
+        return;
+      }
+      const text = state.shop.name + "\nOrder No: " + o.orderNumber + "\nInvoice: " + o.invoiceNumber +
+        "\nCustomer: " + o.customerName + "\nTotal: " + fmtMoney(o.totalAmount) + "\nPaid: " + fmtMoney(o.amountPaid) +
+        "\nBalance Due: " + fmtMoney(o.balanceDue) + "\nExpected Ready: " + o.expectedDate.slice(0, 10) + "\nThank you!";
+      recordNotification(o, "order_received", true, "sms");
+      persist();
+      openSmsComposer(targetMob, text);
     };
 
     const waShareBtn = document.getElementById("btn-wa-share");

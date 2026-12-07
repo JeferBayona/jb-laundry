@@ -144,15 +144,25 @@ class _PosBillingScreenState extends State<PosBillingScreen> {
               if (selected == null) ...<Widget>[
                 const SizedBox(height: 8),
                 TextField(
+                  onChanged: (v) =>
+                      widget.viewModel.setWalkInDetails(name: v),
+                  decoration: const InputDecoration(
+                    labelText: 'Walk-in Customer Name (Optional)',
+                    isDense: true,
+                    prefixIcon: Icon(Icons.person_outline, size: 18),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
                   controller: _walkInMobileCtrl,
                   keyboardType: TextInputType.phone,
                   onChanged: (v) =>
                       widget.viewModel.setWalkInDetails(mobile: v),
                   decoration: const InputDecoration(
-                    hintText:
-                        'Optional Walk-in Mobile for WhatsApp notification',
+                    labelText: 'Walk-in Mobile Number for SMS (Optional)',
+                    hintText: 'e.g. 09171234567 for SMS receipt & ready alert',
                     isDense: true,
-                    prefixIcon: Icon(Icons.chat_bubble_outline, size: 18),
+                    prefixIcon: Icon(Icons.sms_outlined, size: 18),
                   ),
                 ),
               ],

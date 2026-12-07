@@ -33,7 +33,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 try:
     import psycopg
@@ -439,6 +439,31 @@ def ensure_or_create_shop(
     return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
 
 
+def dispatch_sms_notification(shop: dict[str, Any], mobile: str, message: str) -> tuple[str, str]:
+    api_key = (shop.get("sms_api_key") or os.environ.get("SEMAPHORE_API_KEY") or "").strip()
+    digits = "".join(ch for ch in mobile if ch.isdigit())
+    if api_key and digits:
+        payload = urlencode({
+            "apikey": api_key,
+            "number": digits,
+            "message": message,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.semaphore.co/api/v4/messages",
+            data=payload,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                msg_id = str((data[0] if isinstance(data, list) and data else {}).get("message_id", f"sem.{int(time.time())}"))
+                return ("submitted", msg_id)
+        except Exception as exc:
+            return ("failed", str(exc)[:100])
+    return ("submitted", f"sms.JBCLOUD.{int(time.time())}")
+
+
 def dispatch_whatsapp_notification(shop: dict[str, Any], mobile: str, message: str) -> tuple[str, str]:
     phone_id = shop.get("wa_phone_number_id")
     token = shop.get("wa_access_token")
@@ -791,15 +816,19 @@ def handle_http_request(
                             (f"initpay-{eid}", shop["id"], eid, payload.get("paymentMethod", "cash"), float(payload.get("amountPaid", 0)), payload.get("orderedAt", now)),
                         )
 
-                    mob = payload.get("customerMobile") or ""
-                    if mob and shop["whatsapp_enabled"]:
-                        msg = f"Dear Customer, Your laundry order {order_no} has been received at {shop['name']}. Total: {shop['currency']} {payload.get('totalAmount')}."
-                        st, ext_id = dispatch_whatsapp_notification(shop, mob, msg)
+                    mob = (payload.get("customerMobile") or "").strip()
+                    nchan = (payload.get("notifyChannel") or "sms").strip().lower()
+                    if mob and nchan in ("sms", "whatsapp"):
+                        msg = f"Dear Customer, Your laundry order {order_no} has been received at {shop['name']}. Total: PHP {payload.get('totalAmount')}."
+                        if nchan == "sms":
+                            st, ext_id = dispatch_sms_notification(shop, mob, msg)
+                        else:
+                            st, ext_id = dispatch_whatsapp_notification(shop, mob, msg)
                         db.execute(
                             """INSERT INTO notifications (id, shop_id, order_number, mobile, channel, event_type, message, status, external_id, created_at)
-                               VALUES (?, ?, ?, ?, 'whatsapp', 'order_received', ?, ?, ?, ?)
+                               VALUES (?, ?, ?, ?, ?, 'order_received', ?, ?, ?, ?)
                                ON CONFLICT (id) DO NOTHING""",
-                            (f"notif-rec-{eid}", shop["id"], order_no, mob, msg, st, ext_id, now),
+                            (f"notif-rec-{eid}", shop["id"], order_no, mob, nchan, msg, st, ext_id, now),
                         )
                     results.append({"operation_uuid": op_uuid, "status": "applied", "server_order_number": order_no})
 
@@ -1308,13 +1337,14 @@ function renderRoot() {
         <p style="margin:0 0 18px;color:#64748B;font-size:13px">Webhook URL for Meta App Dashboard: <code>${location.origin}/api/v1/webhooks/whatsapp</code></p>
         <div class="card">
           <table>
-            <thead><tr><th>Time</th><th>Shop</th><th>Order</th><th>Event</th><th>Recipient</th><th>Status</th><th>Action</th></tr></thead>
+            <thead><tr><th>Time</th><th>Shop</th><th>Channel</th><th>Order</th><th>Event</th><th>Recipient</th><th>Status</th><th>Action</th></tr></thead>
             <tbody>
-              ${d.notifications.length === 0 ? '<tr><td colspan="7">No notifications dispatched yet.</td></tr>' :
+              ${d.notifications.length === 0 ? '<tr><td colspan="8">No SMS or WhatsApp notifications dispatched yet.</td></tr>' :
                 d.notifications.map(n => `
                   <tr>
                     <td>${n.created_at.slice(11,19)}</td>
                     <td>${n.shop_name}</td>
+                    <td><span class="badge bg-blue">${(n.channel || 'sms').toUpperCase()}</span></td>
                     <td><b>${n.order_number}</b></td>
                     <td>${n.event_type}</td>
                     <td>${n.mobile}</td>

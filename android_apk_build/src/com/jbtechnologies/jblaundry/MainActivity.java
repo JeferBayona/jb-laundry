@@ -64,12 +64,12 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:"))) {
+                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:"))) {
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                         startActivity(intent);
                     } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "WhatsApp or dialer app not installed.", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "Messaging or dialer app not available.", Toast.LENGTH_SHORT).show();
                     }
                     return true;
                 }
@@ -125,6 +125,19 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void openSms(String phoneNumber, String message) {
+            try {
+                String cleanPhone = phoneNumber == null ? "" : phoneNumber.replaceAll("[^0-9+]", "");
+                Intent intent = new Intent(Intent.ACTION_SENDTO);
+                intent.setData(Uri.parse("smsto:" + cleanPhone));
+                intent.putExtra("sms_body", message == null ? "" : message);
+                startActivity(intent);
+            } catch (Exception e) {
+                Toast.makeText(MainActivity.this, "Unable to open SMS Messages app.", Toast.LENGTH_SHORT).show();
+            }
         }
 
         @JavascriptInterface
