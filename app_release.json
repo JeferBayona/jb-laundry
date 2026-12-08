@@ -1,0 +1,6 @@
+{
+    "version_code":  2,
+    "version_name":  "1.0.2",
+    "release_notes":  "Added Walk-in Customer SMS option, PhP-only billing, and automatic cloud app update notifications.",
+    "force_update":  false
+}

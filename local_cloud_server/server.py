@@ -46,6 +46,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 LOCAL_SQLITE_PATH = Path(__file__).resolve().parent / "jb_cloud.sqlite"
 APK_ASSET_HTML = ROOT_DIR / "android_apk_build" / "assets" / "jblaundry.html"
 FINAL_APK_PATH = ROOT_DIR / "dist" / "JBLaundry.apk"
+APP_RELEASE_JSON_PATH = ROOT_DIR / "app_release.json"
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 IS_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
@@ -328,6 +329,16 @@ def init_db() -> None:
             created_at TEXT NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS app_releases (
+            id INTEGER PRIMARY KEY,
+            version_code INTEGER NOT NULL,
+            version_name TEXT NOT NULL,
+            release_notes TEXT NOT NULL,
+            force_update INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """,
     ]
 
     with db_session() as db:
@@ -350,6 +361,33 @@ def init_db() -> None:
                VALUES ('standard', 'Standard Plan', 8.000, 80.000, 1199.00, 11990.00, 5, 1000, 400)
                ON CONFLICT (code) DO NOTHING"""
         )
+        # Sync latest bundled app_release.json metadata into app_releases table
+        rel_meta = {"version_code": 2, "version_name": "1.0.2", "release_notes": "Latest JB Laundry update.", "force_update": False}
+        if APP_RELEASE_JSON_PATH.exists():
+            try:
+                rel_meta.update(json.loads(APP_RELEASE_JSON_PATH.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+        existing_rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1")
+        if not existing_rel or int(rel_meta["version_code"]) > int(existing_rel["version_code"]):
+            db.execute(
+                """INSERT INTO app_releases (id, version_code, version_name, release_notes, force_update, updated_at)
+                   VALUES (1, ?, ?, ?, ?, ?)
+                   ON CONFLICT (id) DO UPDATE SET
+                     version_code = EXCLUDED.version_code,
+                     version_name = EXCLUDED.version_name,
+                     release_notes = EXCLUDED.release_notes,
+                     force_update = EXCLUDED.force_update,
+                     updated_at = EXCLUDED.updated_at""",
+                (
+                    int(rel_meta["version_code"]),
+                    str(rel_meta["version_name"]),
+                    str(rel_meta["release_notes"]),
+                    1 if rel_meta.get("force_update") else 0,
+                    utc_now_iso(),
+                ),
+            )
+
         # Normalize any non-PHP currency records to PHP (PhP-only SaaS configuration)
         db.execute("UPDATE shops SET currency = 'PHP', decimals = 2 WHERE currency != 'PHP'")
         db.execute("UPDATE subscription_payments SET currency = 'PHP' WHERE currency != 'PHP'")
@@ -582,6 +620,23 @@ def handle_http_request(
             "server_time": utc_now_iso(),
         })
 
+    if method == "GET" and path == "/api/v1/app-version":
+        with db_session() as db:
+            rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1") or {
+                "version_code": 2,
+                "version_name": "1.0.2",
+                "release_notes": "Performance and feature updates.",
+                "force_update": 0,
+            }
+        return json_resp(200, {
+            "ok": True,
+            "version_code": int(rel["version_code"]),
+            "version_name": rel["version_name"],
+            "release_notes": rel["release_notes"],
+            "force_update": bool(rel["force_update"]),
+            "download_path": "/download-apk",
+        })
+
     if method == "GET" and path == "/api/v1/plans":
         with db_session() as db:
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
@@ -707,10 +762,23 @@ def handle_http_request(
             payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
+            rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1") or {
+                "version_code": 2,
+                "version_name": "1.0.2",
+                "release_notes": "Performance and feature updates.",
+                "force_update": 0,
+            }
 
         return json_resp(200, {
             "ok": True,
             "server_time": utc_now_iso(),
+            "app_release": {
+                "version_code": int(rel["version_code"]),
+                "version_name": rel["version_name"],
+                "release_notes": rel["release_notes"],
+                "force_update": bool(rel["force_update"]),
+                "download_path": "/download-apk",
+            },
             "plans": plans,
             "shop": {
                 "name": shop["name"],
@@ -929,10 +997,12 @@ def handle_http_request(
                 notifs = db.fetchall("SELECT n.*, s.name as shop_name FROM notifications n JOIN shops s ON s.id = n.shop_id ORDER BY n.created_at DESC LIMIT 30")
                 tickets = db.fetchall("SELECT t.*, s.name as shop_name FROM support_tickets t JOIN shops s ON s.id = t.shop_id ORDER BY t.id DESC")
                 audits = db.fetchall("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 25")
+                app_rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1") or {"version_code": 2, "version_name": "1.0.2", "release_notes": "", "force_update": 0}
 
             return json_resp(200, {
                 "ok": True,
                 "db_engine": "Neon.tech PostgreSQL" if IS_POSTGRES else "Local SQLite",
+                "app_release": app_rel,
                 "shops": shops,
                 "plans": plans,
                 "revenue": revenue,
@@ -940,6 +1010,30 @@ def handle_http_request(
                 "tickets": tickets,
                 "audit_logs": audits,
             })
+
+        if method == "POST" and path == "/api/v1/admin/app-release":
+            vcode = max(1, int(body.get("version_code", 2)))
+            vname = (body.get("version_name") or f"1.0.{vcode}").strip()
+            notes = (body.get("release_notes") or "New improvements available.").strip()
+            force = 1 if body.get("force_update") else 0
+            now = utc_now_iso()
+            with db_session() as db:
+                db.execute(
+                    """INSERT INTO app_releases (id, version_code, version_name, release_notes, force_update, updated_at)
+                       VALUES (1, ?, ?, ?, ?, ?)
+                       ON CONFLICT (id) DO UPDATE SET
+                         version_code = EXCLUDED.version_code,
+                         version_name = EXCLUDED.version_name,
+                         release_notes = EXCLUDED.release_notes,
+                         force_update = EXCLUDED.force_update,
+                         updated_at = EXCLUDED.updated_at""",
+                    (vcode, vname, notes, force, now),
+                )
+                db.execute(
+                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (NULL, 'platform_admin', 'admin.app_release_broadcast', ?, ?)",
+                    (f"v{vname} (build {vcode}) force={bool(force)}", now),
+                )
+            return json_resp(200, {"ok": True})
 
         if method == "POST" and path == "/api/v1/admin/update-plan":
             code = (body.get("code") or "").strip().lower()
@@ -1148,6 +1242,22 @@ async function fetchOverview(forceRender) {
   } catch (e) {}
 }
 
+async function saveAppRelease() {
+  const payload = {
+    version_code: Number(document.getElementById('ota-code').value) || 2,
+    version_name: document.getElementById('ota-name').value,
+    release_notes: document.getElementById('ota-notes').value,
+    force_update: document.getElementById('ota-force').checked
+  };
+  const res = await fetch('/api/v1/admin/app-release', {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    alert('App Update Broadcast saved (v' + payload.version_name + ', Build #' + payload.version_code + '). Shop owners with older builds will see the Update Prompt as soon as they connect online!');
+    fetchOverview(true);
+  }
+}
+
 async function savePlan(code) {
   const payload = {
     code: code,
@@ -1329,6 +1439,22 @@ function renderRoot() {
               `).join('')}
             </tbody>
           </table>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0">🚀 App Auto-Update Broadcast (OTA Prompt for Shop Owners)</h3>
+          <p style="margin:0 0 12px;font-size:12px;color:#64748B">Whenever a shop owner's installed APK build number is lower than <b>Latest Build #</b> below, an Update Prompt pops up automatically on their phone as soon as they connect to the internet.</p>
+          <div style="display:grid;grid-template-columns:130px 150px 1fr;gap:10px;margin-bottom:10px">
+            <div><label style="font-size:11px;font-weight:700">Latest Build #</label><input id="ota-code" type="number" value="${(d.app_release && d.app_release.version_code) || 2}" style="width:100%"></div>
+            <div><label style="font-size:11px;font-weight:700">Version Name</label><input id="ota-name" value="${(d.app_release && d.app_release.version_name) || '1.0.2'}" style="width:100%"></div>
+            <div><label style="font-size:11px;font-weight:700">What's New (Shown on Shop Owner's Popup)</label><input id="ota-notes" value="${((d.app_release && d.app_release.release_notes) || '').replace(/"/g, '&quot;')}" style="width:100%"></div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+            <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;cursor:pointer">
+              <input id="ota-force" type="checkbox" ${d.app_release && d.app_release.force_update ? 'checked' : ''}>
+              Mandatory Update (Hide "Remind Me Later" button on shop phones)
+            </label>
+            <button class="btn btn-primary" onclick="saveAppRelease()">📢 Save & Broadcast Update Prompt</button>
+          </div>
         </div>
       `;
     } else if (currentTab === 'messaging') {

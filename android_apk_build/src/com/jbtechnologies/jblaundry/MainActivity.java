@@ -64,12 +64,13 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:"))) {
+                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:") || url.contains("/download-apk") || url.endsWith(".apk"))) {
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         startActivity(intent);
                     } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "Messaging or dialer app not available.", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "Unable to open external app or browser.", Toast.LENGTH_SHORT).show();
                     }
                     return true;
                 }
@@ -125,6 +126,18 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void downloadApkUpdate(String apkUrl) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                showToast("Downloading JB Laundry update — tap Open/Update when finished.");
+            } catch (Exception e) {
+                showToast("Unable to start update download: " + e.getMessage());
+            }
         }
 
         @JavascriptInterface

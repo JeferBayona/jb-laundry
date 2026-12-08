@@ -159,6 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
+    versionCode: /*__VER_CODE__*/ 2 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.2" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -305,7 +307,9 @@
     customerSearch: "",
     activeReceiptOrder: null,
     activePaymentOrder: null,
-    activeHistoryCustomer: null
+    activeHistoryCustomer: null,
+    pendingAppUpdate: null,
+    dismissedUpdateCode: 0
   };
 
   window.__handleAndroidBack = function() {
@@ -448,6 +452,55 @@
     });
   }
 
+  function getServerOrigin() {
+    const base = (JB_BUILD_CONFIG.productionSaasMode ? JB_BUILD_CONFIG.lockedCloudApiUrl : (state.shop.apiBaseUrl || JB_BUILD_CONFIG.lockedCloudApiUrl)).trim().replace(/\/$/, "");
+    return base.replace(/\/api\/v1$/, "");
+  }
+
+  function evaluateRemoteRelease(rel, manualCheck) {
+    if (!rel || !rel.version_code) return false;
+    const remoteCode = Number(rel.version_code) || 0;
+    if (remoteCode > JB_BUILD_CONFIG.versionCode) {
+      if (manualCheck || rel.force_update || ui.dismissedUpdateCode < remoteCode) {
+        const prevCode = ui.pendingAppUpdate ? ui.pendingAppUpdate.version_code : 0;
+        ui.pendingAppUpdate = {
+          version_code: remoteCode,
+          version_name: rel.version_name || ("1.0." + remoteCode),
+          release_notes: rel.release_notes || "New features and improvements are ready to install.",
+          force_update: !!rel.force_update,
+          download_url: getServerOrigin() + (rel.download_path || "/download-apk")
+        };
+        if (prevCode !== remoteCode || manualCheck) {
+          return true;
+        }
+      }
+    } else if (manualCheck) {
+      toast("You are on the latest version (v" + JB_BUILD_CONFIG.versionName + ")!");
+    }
+    return false;
+  }
+
+  async function checkForAppUpdate(manualCheck) {
+    const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
+    if (!online) {
+      if (manualCheck) toast("Connect to the internet to check for app updates.");
+      return;
+    }
+    try {
+      const origin = getServerOrigin();
+      if (!origin) return;
+      const res = await fetch(origin + "/api/v1/app-version", { headers: { "Accept": "application/json" } });
+      if (res.ok) {
+        const rel = await res.json();
+        if (evaluateRemoteRelease(rel, manualCheck)) {
+          render();
+        }
+      }
+    } catch (e) {
+      if (manualCheck) toast("Could not reach update server right now.");
+    }
+  }
+
   let cloudConnected = false;
   let syncInFlight = false;
 
@@ -526,6 +579,10 @@
       if (pullRes.ok) {
         const pull = await pullRes.json();
         if (!cloudConnected) { cloudConnected = true; changed = true; }
+
+        if (pull.app_release && evaluateRemoteRelease(pull.app_release, false)) {
+          changed = true;
+        }
 
         if (Array.isArray(pull.plans) && pull.plans.length > 0) {
           const prevPlans = JSON.stringify(state.plans || []);
@@ -675,8 +732,9 @@
     const root = document.getElementById("app");
 
     if (!state.currentUser) {
-      root.innerHTML = renderAuthScreen();
+      root.innerHTML = renderAuthScreen() + (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
       bindAuthEvents();
+      bindUpdateModalEvents();
       return;
     }
 
@@ -707,9 +765,11 @@
       renderBottomNav() +
       (ui.activeReceiptOrder ? renderReceiptModal(ui.activeReceiptOrder) : '') +
       (ui.activePaymentOrder ? renderPaymentModal(ui.activePaymentOrder) : '') +
-      (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '');
+      (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '') +
+      (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
 
     bindAppEvents();
+    bindUpdateModalEvents();
   }
 
   function renderAuthScreen() {
@@ -1119,6 +1179,15 @@
           '</div>' +
         '</div>'
       ) : '') +
+      '<div class="card">' +
+        '<div class="row-between">' +
+          '<div>' +
+            '<strong>App Version & Auto-Update</strong>' +
+            '<div style="font-size:12px;color:var(--slate-500);margin-top:3px">Installed: <b>v' + escapeHtml(JB_BUILD_CONFIG.versionName) + ' (Build #' + JB_BUILD_CONFIG.versionCode + ')</b></div>' +
+          '</div>' +
+          '<button class="btn btn-outline btn-sm" id="btn-check-update">🔄 Check for Updates</button>' +
+        '</div>' +
+      '</div>' +
       '<button class="btn btn-rose" id="btn-logout">Sign Out (' + escapeHtml(state.currentUser.name) + ')</button>'
     );
   }
@@ -1206,6 +1275,44 @@
         '</div>' +
       '</div>'
     );
+  }
+
+  function renderUpdateModal(upd) {
+    return (
+      '<div class="modal-backdrop" style="z-index:120">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:0.8px">JB LAUNDRY AUTO-UPDATE</div>' +
+          '<h2 style="margin:6px 0 4px;font-size:20px">🚀 New Update Available (v' + escapeHtml(upd.version_name) + ')</h2>' +
+          '<div style="font-size:12px;color:var(--slate-500);margin-bottom:12px">Current: v' + escapeHtml(JB_BUILD_CONFIG.versionName) + ' ➔ New: <b>v' + escapeHtml(upd.version_name) + '</b></div>' +
+          '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:12px;font-size:13px;margin-bottom:12px">' +
+            '<div style="font-weight:800;margin-bottom:4px">What\'s New:</div>' +
+            '<div>' + escapeHtml(upd.release_notes) + '</div>' +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--green);font-weight:700;margin-bottom:14px">✓ All your laundry orders, customers, and login stay safely saved during update.</div>' +
+          '<button class="btn btn-green" id="btn-install-ota-update">⬇ Download & Install Update Now</button>' +
+          (!upd.force_update ? '<button class="btn btn-outline" id="btn-dismiss-ota-update" style="margin-top:8px">Remind Me Later</button>' : '') +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function bindUpdateModalEvents() {
+    const dlBtn = document.getElementById("btn-install-ota-update");
+    if (dlBtn) dlBtn.onclick = () => {
+      const upd = ui.pendingAppUpdate;
+      if (!upd) return;
+      if (window.JBAndroid && window.JBAndroid.downloadApkUpdate) {
+        window.JBAndroid.downloadApkUpdate(upd.download_url);
+      } else {
+        window.open(upd.download_url, "_blank");
+      }
+    };
+    const laterBtn = document.getElementById("btn-dismiss-ota-update");
+    if (laterBtn) laterBtn.onclick = () => {
+      if (ui.pendingAppUpdate) ui.dismissedUpdateCode = ui.pendingAppUpdate.version_code;
+      ui.pendingAppUpdate = null;
+      render();
+    };
   }
 
   function renderCustomerHistoryModal(cust) {
@@ -1681,6 +1788,9 @@
       toast("Added " + n);
     };
 
+    const checkUpdBtn = document.getElementById("btn-check-update");
+    if (checkUpdBtn) checkUpdBtn.onclick = () => { checkForAppUpdate(true); };
+
     const logoutBtn = document.getElementById("btn-logout");
     if (logoutBtn) logoutBtn.onclick = () => { state.currentUser = null; persist(); render(); };
 
@@ -1775,10 +1885,18 @@
       : "http://192.168.100.81:8080/api/v1";
   }
 
+  // Automatically check for app updates & sync immediately when phone connects to internet
+  window.addEventListener("online", function() {
+    checkForAppUpdate(false);
+    if (state.currentUser) tryCloudSync(false);
+  });
+
   render();
+  checkForAppUpdate(false);
   tryCloudSync(false);
   setInterval(function() {
     if (state.currentUser) tryCloudSync(false);
+    else checkForAppUpdate(false);
   }, 6000);
 })();
 </script>
