@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 3 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.3" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 4 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.4" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -267,6 +267,7 @@
   }
 
   function loadPersistedState() {
+    const defaults = createInitialState();
     try {
       let raw = "";
       if (window.JBAndroid && window.JBAndroid.loadState) {
@@ -276,12 +277,26 @@
         raw = localStorage.getItem(STORE_KEY) || "";
       }
       if (raw) {
-        const merged = Object.assign(createInitialState(), JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        const merged = Object.assign({}, defaults, parsed);
+        merged.shop = Object.assign({}, defaults.shop, parsed.shop || {});
         merged.locale = "en";
+        merged.stages = DEFAULT_STAGES;
+        merged.shop.currency = "PHP";
+        merged.shop.decimals = 2;
+        if (JB_BUILD_CONFIG.productionSaasMode) {
+          merged.shop.apiBaseUrl = JB_BUILD_CONFIG.lockedCloudApiUrl;
+        }
+        if (merged.shop.name === "JB Laundry Express" && !merged.shop.appLabel) {
+          merged.shop.name = "JB Laundry";
+        }
+        if (!Array.isArray(merged.catalog) || merged.catalog.some(it => it && (it.ar || /[\u0600-\u06FF]/.test(JSON.stringify(it)) || Number(it.rate) < 5))) {
+          merged.catalog = DEFAULT_CATALOG;
+        }
         return merged;
       }
     } catch (e) {}
-    return createInitialState();
+    return defaults;
   }
 
   let state = loadPersistedState();
@@ -453,33 +468,126 @@
     });
   }
 
+  const __nativeHttpWaiters = {};
+  window.__resolveNativeHttp = function(rawPayload) {
+    try {
+      const p = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
+      const waiter = p && p.reqId ? __nativeHttpWaiters[p.reqId] : null;
+      if (!waiter) return;
+      delete __nativeHttpWaiters[p.reqId];
+      if (!p.status || p.error) {
+        waiter.reject(new Error(p.error || "Network error"));
+        return;
+      }
+      const status = Number(p.status) || 0;
+      const bodyText = String(p.body == null ? "" : p.body);
+      waiter.resolve({
+        ok: status >= 200 && status < 300,
+        status: status,
+        text: async () => bodyText,
+        json: async () => JSON.parse(bodyText)
+      });
+    } catch (e) {}
+  };
+
+  async function apiFetch(url, opts) {
+    const options = opts || {};
+    if (window.JBAndroid && window.JBAndroid.httpRequestAsync) {
+      return new Promise((resolve, reject) => {
+        const reqId = "req-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+        __nativeHttpWaiters[reqId] = { resolve, reject };
+        setTimeout(() => {
+          if (__nativeHttpWaiters[reqId]) {
+            delete __nativeHttpWaiters[reqId];
+            reject(new Error("Request timeout"));
+          }
+        }, 28000);
+        try {
+          window.JBAndroid.httpRequestAsync(
+            reqId,
+            options.method || "GET",
+            url,
+            JSON.stringify(options.headers || {}),
+            options.body || ""
+          );
+        } catch (err) {
+          delete __nativeHttpWaiters[reqId];
+          reject(err);
+        }
+      });
+    }
+    return fetch(url, Object.assign({ cache: "no-store" }, options));
+  }
+
+  function getInstalledVersionCode() {
+    try {
+      if (window.JBAndroid && window.JBAndroid.getInstalledVersionCode) {
+        const nativeCode = Number(window.JBAndroid.getInstalledVersionCode());
+        if (nativeCode > 0) return Math.max(nativeCode, JB_BUILD_CONFIG.versionCode);
+      }
+    } catch (e) {}
+    return JB_BUILD_CONFIG.versionCode;
+  }
+
+  function getInstalledVersionName() {
+    try {
+      if (window.JBAndroid && window.JBAndroid.getInstalledVersionName) {
+        const n = window.JBAndroid.getInstalledVersionName();
+        if (n) return n;
+      }
+    } catch (e) {}
+    return JB_BUILD_CONFIG.versionName;
+  }
+
+  function getActiveApiBase() {
+    return (JB_BUILD_CONFIG.productionSaasMode
+      ? JB_BUILD_CONFIG.lockedCloudApiUrl
+      : (state.shop.apiBaseUrl || JB_BUILD_CONFIG.lockedCloudApiUrl)
+    ).trim().replace(/\/$/, "");
+  }
+
   function getServerOrigin() {
-    const base = (JB_BUILD_CONFIG.productionSaasMode ? JB_BUILD_CONFIG.lockedCloudApiUrl : (state.shop.apiBaseUrl || JB_BUILD_CONFIG.lockedCloudApiUrl)).trim().replace(/\/$/, "");
-    return base.replace(/\/api\/v1$/, "");
+    return getActiveApiBase().replace(/\/api\/v1$/, "");
   }
 
   function evaluateRemoteRelease(rel, manualCheck) {
     if (!rel || !rel.version_code) return false;
     const remoteCode = Number(rel.version_code) || 0;
-    if (remoteCode > JB_BUILD_CONFIG.versionCode) {
+    const installedCode = getInstalledVersionCode();
+    if (remoteCode > installedCode) {
       if (manualCheck || rel.force_update || ui.dismissedUpdateCode < remoteCode) {
         const prevCode = ui.pendingAppUpdate ? ui.pendingAppUpdate.version_code : 0;
+        const dlPath = rel.download_path || ("/download-apk?v=" + remoteCode);
         ui.pendingAppUpdate = {
           version_code: remoteCode,
           version_name: rel.version_name || ("1.0." + remoteCode),
           release_notes: rel.release_notes || "New features and improvements are ready to install.",
           force_update: !!rel.force_update,
-          download_url: getServerOrigin() + (rel.download_path || "/download-apk")
+          download_url: getServerOrigin() + dlPath
         };
         if (prevCode !== remoteCode || manualCheck) {
           return true;
         }
       }
     } else if (manualCheck) {
-      toast("You are on the latest version (v" + JB_BUILD_CONFIG.versionName + ")!");
+      toast("You are on the latest version (v" + getInstalledVersionName() + " · Build #" + installedCode + ")!");
     }
     return false;
   }
+
+  window.__onNativeUpdateJson = function(rawJson) {
+    try {
+      const rel = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+      if (evaluateRemoteRelease(rel, false)) {
+        render();
+      }
+    } catch (e) {}
+  };
+
+  window.__onNativeNetworkOnline = function() {
+    checkForAppUpdate(false);
+    tryCloudSync(false);
+  };
 
   async function checkForAppUpdate(manualCheck) {
     const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
@@ -490,15 +598,18 @@
     try {
       const origin = getServerOrigin();
       if (!origin) return;
-      const res = await fetch(origin + "/api/v1/app-version", { headers: { "Accept": "application/json" } });
+      if (manualCheck) toast("Checking for JB Laundry updates...");
+      const res = await apiFetch(origin + "/api/v1/app-version?t=" + Date.now(), { headers: { "Accept": "application/json" } });
       if (res.ok) {
         const rel = await res.json();
         if (evaluateRemoteRelease(rel, manualCheck)) {
           render();
         }
+      } else if (manualCheck) {
+        toast("Update server returned HTTP " + res.status);
       }
     } catch (e) {
-      if (manualCheck) toast("Could not reach update server right now.");
+      if (manualCheck) toast("Could not reach update server — waking cloud server, try again in 10s.");
     }
   }
 
@@ -518,8 +629,9 @@
   }
 
   async function tryCloudSync(manualTrigger) {
-    const base = (state.shop.apiBaseUrl || "").trim().replace(/\/$/, "");
+    const base = getActiveApiBase();
     if (!base || syncInFlight) return;
+    state.shop.apiBaseUrl = base;
     const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
     if (!online) {
       cloudConnected = false;
@@ -539,7 +651,7 @@
         };
         if (state.shop.authToken) pushHeaders["Authorization"] = "Bearer " + state.shop.authToken;
 
-        const pushRes = await fetch(base + "/sync/push", {
+        const pushRes = await apiFetch(base + "/sync/push", {
           method: "POST",
           headers: pushHeaders,
           body: JSON.stringify({
@@ -573,7 +685,7 @@
       };
       if (state.shop.authToken) pullHeaders["Authorization"] = "Bearer " + state.shop.authToken;
 
-      const pullRes = await fetch(base + "/sync/pull?shop_phone=" + encodeURIComponent(state.shop.phone || "+639171234567"), {
+      const pullRes = await apiFetch(base + "/sync/pull?shop_phone=" + encodeURIComponent(state.shop.phone || "+639171234567") + "&t=" + Date.now(), {
         headers: pullHeaders
       });
 
@@ -764,7 +876,7 @@
       '<div class="topbar">' +
         '<div>' +
           '<div class="topbar-title">' + escapeHtml(state.shop.name) + '</div>' +
-          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · PhP (₱)</div>' +
+          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · PhP (₱) · v' + escapeHtml(getInstalledVersionName()) + '</div>' +
         '</div>' +
         '<div class="row">' +
           '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now">' +
@@ -791,6 +903,7 @@
         '<div class="card" style="padding:22px">' +
           '<div class="row-between" style="margin-bottom:10px">' +
             '<span style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:1px">JB TECHNOLOGIES LLC</span>' +
+            '<span style="font-size:11px;font-weight:700;color:var(--slate-500)">v' + escapeHtml(getInstalledVersionName()) + ' (#' + getInstalledVersionCode() + ')</span>' +
           '</div>' +
           '<h1 style="margin:0 0 4px;font-size:24px">' + escapeHtml(brandHeading) + '</h1>' +
           '<p style="margin:0 0 18px;color:var(--slate-500);font-size:13px">' + escapeHtml(t("tagline")) + '</p>' +
@@ -815,6 +928,7 @@
             '<button class="btn btn-green" id="btn-do-reg">' + escapeHtml(t("registerShop")) + '</button>' +
             '<button class="btn btn-outline" id="btn-switch-login" style="margin-top:8px">Back to Sign In</button>'
           )) +
+          '<button class="btn btn-outline btn-sm" id="btn-auth-check-update" style="margin-top:14px;width:100%">🔄 Check for App Update (v' + escapeHtml(getInstalledVersionName()) + ')</button>' +
         '</div>' +
       '</div>'
     );
@@ -1358,6 +1472,9 @@
     const swLog = document.getElementById("btn-switch-login");
     if (swLog) swLog.onclick = () => { ui.authMode = "login"; render(); };
 
+    const authUpd = document.getElementById("btn-auth-check-update");
+    if (authUpd) authUpd.onclick = () => { checkForAppUpdate(true); };
+
     document.querySelectorAll("[data-quick-emp]").forEach(btn => {
       btn.onclick = () => {
         const emp = state.employees.find(e => String(e.id) === btn.getAttribute("data-quick-emp"));
@@ -1376,10 +1493,10 @@
       const pin = document.getElementById("login-pin").value.trim();
       if (!mob || !pin) { toast("Enter mobile number and password/PIN."); return; }
 
-      const base = (JB_BUILD_CONFIG.productionSaasMode ? JB_BUILD_CONFIG.lockedCloudApiUrl : state.shop.apiBaseUrl || "").replace(/\/$/, "");
+      const base = getActiveApiBase();
       if (base) {
         try {
-          const res = await fetch(base + "/auth/login", {
+          const res = await apiFetch(base + "/auth/login", {
             method: "POST",
             headers: { "Content-Type": "application/json", "Accept": "application/json" },
             body: JSON.stringify({ mobile: mob, password: pin })
@@ -1438,10 +1555,10 @@
       const cur = "PHP";
       if (!sName || !oName || !mob) { toast("Please fill shop name, owner, and mobile."); return; }
 
-      const base = (JB_BUILD_CONFIG.productionSaasMode ? JB_BUILD_CONFIG.lockedCloudApiUrl : state.shop.apiBaseUrl || "").replace(/\/$/, "");
+      const base = getActiveApiBase();
       if (base) {
         try {
-          const res = await fetch(base + "/auth/register-shop", {
+          const res = await apiFetch(base + "/auth/register-shop", {
             method: "POST",
             headers: { "Content-Type": "application/json", "Accept": "application/json" },
             body: JSON.stringify({ shop_name: sName, owner_name: oName, mobile: mob, password: pin, currency_code: "PHP" })
@@ -1910,26 +2027,34 @@
     if (histBg) histBg.onclick = () => { ui.activeHistoryCustomer = null; render(); };
   }
 
-  // Ensure existing saved state gets default LAN URL if previously blank
-  if (!state.shop.apiBaseUrl) {
+  // Ensure existing saved state gets locked cloud URL in production SaaS mode
+  if (JB_BUILD_CONFIG.productionSaasMode) {
+    state.shop.apiBaseUrl = JB_BUILD_CONFIG.lockedCloudApiUrl;
+  } else if (!state.shop.apiBaseUrl) {
     state.shop.apiBaseUrl = (window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0)
       ? (window.location.origin + "/api/v1")
       : "http://192.168.100.81:8080/api/v1";
   }
 
-  // Automatically check for app updates & sync immediately when phone connects to internet
+  // Automatically check for app updates & sync immediately when phone connects to internet or returns to foreground
   window.addEventListener("online", function() {
     checkForAppUpdate(false);
-    if (state.currentUser) tryCloudSync(false);
+    tryCloudSync(false);
+  });
+  document.addEventListener("visibilitychange", function() {
+    if (!document.hidden) {
+      checkForAppUpdate(false);
+      tryCloudSync(false);
+    }
   });
 
   render();
   checkForAppUpdate(false);
   tryCloudSync(false);
   setInterval(function() {
-    if (state.currentUser) tryCloudSync(false);
-    else checkForAppUpdate(false);
-  }, 6000);
+    checkForAppUpdate(false);
+    tryCloudSync(false);
+  }, 8000);
 })();
 </script>
 </body>

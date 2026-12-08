@@ -4,13 +4,18 @@ import android.app.Activity;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
+import android.net.NetworkRequest;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
@@ -25,9 +30,23 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+
 public class MainActivity extends Activity {
+    private static final String CLOUD_ORIGIN = "https://jb-laundry-cloud.onrender.com";
     private WebView webView;
     private LocalSqliteStore sqliteStore;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile boolean pageLoaded = false;
+    private volatile String pendingNativeReleaseJson = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -50,18 +69,31 @@ public class MainActivity extends Activity {
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(true);
         settings.setAllowContentAccess(true);
+        settings.setAllowFileAccessFromFileURLs(true);
+        settings.setAllowUniversalAccessFromFileURLs(true);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
         settings.setSupportZoom(false);
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
-        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
 
+        webView.clearCache(true);
         webView.setBackgroundColor(Color.parseColor("#F8FAFC"));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.addJavascriptInterface(new JbNativeBridge(), "JBAndroid");
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                pageLoaded = true;
+                if (pendingNativeReleaseJson != null) {
+                    deliverNativeReleaseToJs(pendingNativeReleaseJson);
+                }
+                triggerNativeOtaCheck();
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:") || url.contains("/download-apk") || url.endsWith(".apk"))) {
@@ -80,6 +112,102 @@ public class MainActivity extends Activity {
 
         webView.setWebChromeClient(new WebChromeClient());
         webView.loadUrl("file:///android_asset/jblaundry.html");
+
+        registerRealtimeNetworkListener();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        triggerNativeOtaCheck();
+        notifyJsNetworkOnline();
+    }
+
+    private void registerRealtimeNetworkListener() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    triggerNativeOtaCheck();
+                    notifyJsNetworkOnline();
+                }
+            };
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(networkCallback);
+            } else {
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build();
+                cm.registerNetworkCallback(req, networkCallback);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void notifyJsNetworkOnline() {
+        if (!pageLoaded || webView == null) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript("window.__onNativeNetworkOnline && window.__onNativeNetworkOnline()", null);
+                }
+            }
+        });
+    }
+
+    private void deliverNativeReleaseToJs(final String releaseJson) {
+        if (!pageLoaded || webView == null || releaseJson == null) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    String quoted = JSONObject.quote(releaseJson);
+                    webView.evaluateJavascript("window.__onNativeUpdateJson && window.__onNativeUpdateJson(" + quoted + ")", null);
+                }
+            }
+        });
+    }
+
+    private void triggerNativeOtaCheck() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    URL url = new URL(CLOUD_ORIGIN + "/api/v1/app-version?t=" + System.currentTimeMillis());
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(25000);
+                    conn.setUseCaches(false);
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setRequestProperty("Cache-Control", "no-cache");
+                    int code = conn.getResponseCode();
+                    if (code >= 200 && code < 300) {
+                        String body = readStream(conn.getInputStream());
+                        pendingNativeReleaseJson = body;
+                        deliverNativeReleaseToJs(body);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        }).start();
+    }
+
+    private static String readStream(InputStream is) throws Exception {
+        if (is == null) return "";
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            baos.write(buf, 0, n);
+        }
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
     }
 
     public class JbNativeBridge {
@@ -94,6 +222,26 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public int getInstalledVersionCode() {
+            try {
+                PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+                return pInfo.versionCode;
+            } catch (Exception e) {
+                return 1;
+            }
+        }
+
+        @JavascriptInterface
+        public String getInstalledVersionName() {
+            try {
+                PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+                return pInfo.versionName != null ? pInfo.versionName : "1.0.0";
+            } catch (Exception e) {
+                return "1.0.0";
+            }
+        }
+
+        @JavascriptInterface
         public boolean isNetworkConnected() {
             try {
                 ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -103,6 +251,73 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 return true;
             }
+        }
+
+        @JavascriptInterface
+        public void httpRequestAsync(final String reqId, final String method, final String urlStr, final String headersJson, final String bodyStr) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    int status = 0;
+                    String respBody = "";
+                    String errMsg = "";
+                    HttpURLConnection conn = null;
+                    try {
+                        URL url = new URL(urlStr);
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setRequestMethod(method == null || method.isEmpty() ? "GET" : method);
+                        conn.setConnectTimeout(20000);
+                        conn.setReadTimeout(25000);
+                        conn.setUseCaches(false);
+                        conn.setRequestProperty("Cache-Control", "no-cache");
+
+                        if (headersJson != null && !headersJson.isEmpty()) {
+                            JSONObject hdrs = new JSONObject(headersJson);
+                            Iterator<String> keys = hdrs.keys();
+                            while (keys.hasNext()) {
+                                String k = keys.next();
+                                conn.setRequestProperty(k, hdrs.optString(k, ""));
+                            }
+                        }
+
+                        if (bodyStr != null && !bodyStr.isEmpty() && !"GET".equalsIgnoreCase(method)) {
+                            conn.setDoOutput(true);
+                            byte[] outBytes = bodyStr.getBytes(StandardCharsets.UTF_8);
+                            conn.setFixedLengthStreamingMode(outBytes.length);
+                            OutputStream os = conn.getOutputStream();
+                            os.write(outBytes);
+                            os.flush();
+                            os.close();
+                        }
+
+                        status = conn.getResponseCode();
+                        InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
+                        respBody = readStream(is);
+                    } catch (Exception e) {
+                        errMsg = e.getMessage() != null ? e.getMessage() : "Network error";
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
+
+                    try {
+                        JSONObject payload = new JSONObject();
+                        payload.put("reqId", reqId);
+                        payload.put("status", status);
+                        payload.put("body", respBody);
+                        payload.put("error", errMsg);
+                        final String quoted = JSONObject.quote(payload.toString());
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (webView != null) {
+                                    webView.evaluateJavascript("window.__resolveNativeHttp && window.__resolveNativeHttp(" + quoted + ")", null);
+                                }
+                            }
+                        });
+                    } catch (Exception ignored) {
+                    }
+                }
+            }).start();
         }
 
         @JavascriptInterface
@@ -248,6 +463,13 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try {
+            if (networkCallback != null) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) {
+        }
         if (webView != null) {
             webView.destroy();
         }

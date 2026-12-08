@@ -1,6 +1,6 @@
 {
-    "version_code":  3,
-    "version_name":  "1.0.3",
-    "release_notes":  "Added personalized Shop App Name Label and Order Prefix synced live from Admin Panel.",
+    "version_code":  4,
+    "version_name":  "1.0.4",
+    "release_notes":  "Native Android real-time OTA Auto-Update engine, personalized Shop App Label sync, Walk-in SMS, and PhP-only clean English UI.",
     "force_update":  false
 }

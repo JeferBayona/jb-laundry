@@ -550,6 +550,41 @@ def require_admin(headers: dict[str, str]) -> dict[str, Any] | None:
     return None
 
 
+def get_current_app_release(db: DbSession) -> dict[str, Any]:
+    disk_meta = {"version_code": 2, "version_name": "1.0.2", "release_notes": "Performance and feature updates.", "force_update": False}
+    if APP_RELEASE_JSON_PATH.exists():
+        try:
+            disk_meta.update(json.loads(APP_RELEASE_JSON_PATH.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1")
+    if not rel or int(disk_meta["version_code"]) > int(rel["version_code"]):
+        db.execute(
+            """INSERT INTO app_releases (id, version_code, version_name, release_notes, force_update, updated_at)
+               VALUES (1, ?, ?, ?, ?, ?)
+               ON CONFLICT (id) DO UPDATE SET
+                 version_code = EXCLUDED.version_code,
+                 version_name = EXCLUDED.version_name,
+                 release_notes = EXCLUDED.release_notes,
+                 force_update = EXCLUDED.force_update,
+                 updated_at = EXCLUDED.updated_at""",
+            (
+                int(disk_meta["version_code"]),
+                str(disk_meta["version_name"]),
+                str(disk_meta["release_notes"]),
+                1 if disk_meta.get("force_update") else 0,
+                utc_now_iso(),
+            ),
+        )
+        rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1")
+    return rel or {
+        "version_code": int(disk_meta["version_code"]),
+        "version_name": str(disk_meta["version_name"]),
+        "release_notes": str(disk_meta["release_notes"]),
+        "force_update": 1 if disk_meta.get("force_update") else 0,
+    }
+
+
 def json_resp(status: int, payload: dict[str, Any]) -> tuple[int, list[tuple[str, str]], bytes]:
     raw = json.dumps(payload).encode("utf-8")
     return (
@@ -557,9 +592,11 @@ def json_resp(status: int, payload: dict[str, Any]) -> tuple[int, list[tuple[str
         [
             ("Content-Type", "application/json; charset=utf-8"),
             ("Content-Length", str(len(raw))),
+            ("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"),
+            ("Pragma", "no-cache"),
             ("Access-Control-Allow-Origin", "*"),
             ("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, OPTIONS"),
-            ("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Shop-Phone"),
+            ("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Shop-Phone, Cache-Control"),
         ],
         raw,
     )
@@ -572,6 +609,7 @@ def html_resp(status: int, html: str) -> tuple[int, list[tuple[str, str]], bytes
         [
             ("Content-Type", "text/html; charset=utf-8"),
             ("Content-Length", str(len(raw))),
+            ("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"),
         ],
         raw,
     )
@@ -606,12 +644,20 @@ def handle_http_request(
     if method == "GET" and path == "/download-apk":
         if FINAL_APK_PATH.exists():
             apk = FINAL_APK_PATH.read_bytes()
+            vname = "latest"
+            try:
+                with db_session() as db:
+                    rel = get_current_app_release(db)
+                    vname = str(rel.get("version_name") or "latest").replace('"', "")
+            except Exception:
+                pass
             return (
                 200,
                 [
                     ("Content-Type", "application/vnd.android.package-archive"),
-                    ("Content-Disposition", 'attachment; filename="JBLaundry.apk"'),
+                    ("Content-Disposition", f'attachment; filename="JBLaundry-v{vname}.apk"'),
                     ("Content-Length", str(len(apk))),
+                    ("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"),
                 ],
                 apk,
             )
@@ -627,19 +673,15 @@ def handle_http_request(
 
     if method == "GET" and path == "/api/v1/app-version":
         with db_session() as db:
-            rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1") or {
-                "version_code": 2,
-                "version_name": "1.0.2",
-                "release_notes": "Performance and feature updates.",
-                "force_update": 0,
-            }
+            rel = get_current_app_release(db)
+        vcode = int(rel["version_code"])
         return json_resp(200, {
             "ok": True,
-            "version_code": int(rel["version_code"]),
+            "version_code": vcode,
             "version_name": rel["version_name"],
             "release_notes": rel["release_notes"],
             "force_update": bool(rel["force_update"]),
-            "download_path": "/download-apk",
+            "download_path": f"/download-apk?v={vcode}",
         })
 
     if method == "GET" and path == "/api/v1/plans":
@@ -769,22 +811,18 @@ def handle_http_request(
             payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
-            rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1") or {
-                "version_code": 2,
-                "version_name": "1.0.2",
-                "release_notes": "Performance and feature updates.",
-                "force_update": 0,
-            }
+            rel = get_current_app_release(db)
 
+        vcode = int(rel["version_code"])
         return json_resp(200, {
             "ok": True,
             "server_time": utc_now_iso(),
             "app_release": {
-                "version_code": int(rel["version_code"]),
+                "version_code": vcode,
                 "version_name": rel["version_name"],
                 "release_notes": rel["release_notes"],
                 "force_update": bool(rel["force_update"]),
-                "download_path": "/download-apk",
+                "download_path": f"/download-apk?v={vcode}",
             },
             "plans": plans,
             "shop": {
@@ -1005,7 +1043,7 @@ def handle_http_request(
                 notifs = db.fetchall("SELECT n.*, s.name as shop_name FROM notifications n JOIN shops s ON s.id = n.shop_id ORDER BY n.created_at DESC LIMIT 30")
                 tickets = db.fetchall("SELECT t.*, s.name as shop_name FROM support_tickets t JOIN shops s ON s.id = t.shop_id ORDER BY t.id DESC")
                 audits = db.fetchall("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 25")
-                app_rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1") or {"version_code": 2, "version_name": "1.0.2", "release_notes": "", "force_update": 0}
+                app_rel = get_current_app_release(db)
 
             return json_resp(200, {
                 "ok": True,
