@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 2 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.2" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 3 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.3" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -220,7 +220,8 @@
       locale: "en",
       currentUser: null,
       shop: {
-        name: "JB Laundry Express",
+        name: "JB Laundry",
+        appLabel: "",
         prefix: "JB",
         nextSeq: 1001,
         phone: "+639171234567",
@@ -596,6 +597,17 @@
         if (pull.shop) {
           state.shop.currency = "PHP";
           state.shop.decimals = 2;
+          const remoteLabel = (pull.shop.appLabel || pull.shop.name || "").trim();
+          if (remoteLabel && (remoteLabel !== state.shop.name || remoteLabel !== state.shop.appLabel)) {
+            state.shop.name = remoteLabel;
+            state.shop.appLabel = remoteLabel;
+            document.title = remoteLabel;
+            changed = true;
+          }
+          if (pull.shop.prefix && pull.shop.prefix !== state.shop.prefix) {
+            state.shop.prefix = pull.shop.prefix;
+            changed = true;
+          }
           if (pull.shop.expiresAt && pull.shop.expiresAt !== state.shop.expiresAt) {
             state.shop.expiresAt = pull.shop.expiresAt;
             changed = true;
@@ -773,13 +785,14 @@
   }
 
   function renderAuthScreen() {
+    const brandHeading = (state.shop.appLabel && state.shop.appLabel.trim()) ? state.shop.appLabel : t("brand");
     return (
       '<div class="container" style="max-width:460px;padding-top:26px">' +
         '<div class="card" style="padding:22px">' +
           '<div class="row-between" style="margin-bottom:10px">' +
             '<span style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:1px">JB TECHNOLOGIES LLC</span>' +
           '</div>' +
-          '<h1 style="margin:0 0 4px;font-size:24px">' + escapeHtml(t("brand")) + '</h1>' +
+          '<h1 style="margin:0 0 4px;font-size:24px">' + escapeHtml(brandHeading) + '</h1>' +
           '<p style="margin:0 0 18px;color:var(--slate-500);font-size:13px">' + escapeHtml(t("tagline")) + '</p>' +
           (ui.authMode === "login" ? (
             '<div class="field"><label>Mobile Number</label><input class="input" id="login-mobile" type="tel" value="' + (JB_BUILD_CONFIG.productionSaasMode ? '' : '09170000001') + '" placeholder="Enter registered mobile number"></div>' +
@@ -1140,7 +1153,9 @@
     return (
       '<div class="card">' +
         '<strong>Shop Configuration & Thermal Printer (PhP ₱)</strong>' +
-        '<div class="field" style="margin-top:10px"><label>Shop Name</label><input class="input" id="set-shop-name" value="' + escapeHtml(state.shop.name) + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
+        '<div class="field" style="margin-top:10px"><label>App / Shop Brand Label ' + (JB_BUILD_CONFIG.productionSaasMode ? '(Personalized via JB Admin Panel)' : '') + '</label>' +
+          '<input class="input" id="set-shop-name" value="' + escapeHtml(state.shop.name) + '" ' + (!isOwner || JB_BUILD_CONFIG.productionSaasMode ? 'disabled' : '') + '>' +
+        '</div>' +
         '<div class="row">' +
           '<div class="field" style="flex:1"><label>VAT Rate (%)</label><input class="input" id="set-vat" type="number" step="0.5" value="' + state.shop.vatRate + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
           '<div class="field" style="flex:1"><label>Receipt Paper</label>' +
@@ -1378,7 +1393,13 @@
               state.notifications = [];
               state.syncQueue = [];
             }
-            Object.assign(state.shop, data.shop, { authToken: data.token, apiBaseUrl: base });
+            Object.assign(state.shop, data.shop, {
+              name: data.shop.appLabel || data.shop.name,
+              appLabel: data.shop.appLabel || data.shop.name,
+              authToken: data.token,
+              apiBaseUrl: base
+            });
+            document.title = state.shop.name;
             state.currentUser = { id: data.user.id, name: data.user.name, mobile: data.user.mobile, pin: pin, role: data.user.role, active: true };
             const exIdx = state.employees.findIndex(e => e.mobile === mob);
             if (exIdx >= 0) state.employees[exIdx] = state.currentUser;
@@ -1432,7 +1453,15 @@
             state.payments = [];
             state.notifications = [];
             state.syncQueue = [];
-            Object.assign(state.shop, data.shop, { authToken: data.token, apiBaseUrl: base, currency: "PHP", decimals: 2 });
+            Object.assign(state.shop, data.shop, {
+              name: data.shop.appLabel || data.shop.name,
+              appLabel: data.shop.appLabel || data.shop.name,
+              authToken: data.token,
+              apiBaseUrl: base,
+              currency: "PHP",
+              decimals: 2
+            });
+            document.title = state.shop.name;
             const owner = { id: data.user.id, name: oName, mobile: mob, pin: pin, role: "owner", active: true };
             state.employees = [owner];
             state.currentUser = owner;
@@ -1757,7 +1786,10 @@
     // Settings Events
     const saveShopBtn = document.getElementById("btn-save-shop-settings");
     if (saveShopBtn) saveShopBtn.onclick = () => {
-      state.shop.name = document.getElementById("set-shop-name").value.trim() || state.shop.name;
+      if (!JB_BUILD_CONFIG.productionSaasMode) {
+        state.shop.name = document.getElementById("set-shop-name").value.trim() || state.shop.name;
+        state.shop.appLabel = state.shop.name;
+      }
       state.shop.currency = "PHP";
       state.shop.decimals = 2;
       state.shop.vatRate = Number(document.getElementById("set-vat").value) || 0;

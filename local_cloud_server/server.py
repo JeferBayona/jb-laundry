@@ -345,11 +345,16 @@ def init_db() -> None:
         for stmt in statements:
             db.execute(stmt)
 
-        # Backwards-compatible column migration if upgrading existing local sqlite DB
-        if not IS_POSTGRES:
+        # Backwards-compatible column migrations for both PostgreSQL and SQLite
+        if IS_POSTGRES:
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS app_label TEXT")
+        else:
             cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
             if "grace_ends_at" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN grace_ends_at TEXT NOT NULL DEFAULT '2027-01-15'")
+            if "app_label" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN app_label TEXT")
+        db.execute("UPDATE shops SET app_label = name WHERE app_label IS NULL OR app_label = ''")
 
         db.execute(
             """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
@@ -674,12 +679,13 @@ def handle_http_request(
             "token": tok,
             "user": {"id": user_row["id"], "name": owner_name, "mobile": mobile, "role": "owner"},
             "shop": {
-                "name": shop["name"],
+                "name": shop.get("app_label") or shop["name"],
+                "appLabel": shop.get("app_label") or shop["name"],
                 "phone": shop["phone"],
                 "prefix": shop["prefix"],
                 "nextSeq": shop["next_seq"],
-                "currency": shop["currency"],
-                "decimals": shop["decimals"],
+                "currency": "PHP",
+                "decimals": 2,
                 "vatRate": shop["vat_rate"],
                 "subscriptionPlan": shop["plan_code"].capitalize(),
                 "subscriptionStatus": shop["subscription_status"],
@@ -706,12 +712,13 @@ def handle_http_request(
             "token": tok,
             "user": {"id": user["id"], "name": user["name"], "mobile": user["mobile"], "role": user["role"]},
             "shop": {
-                "name": shop["name"],
+                "name": shop.get("app_label") or shop["name"],
+                "appLabel": shop.get("app_label") or shop["name"],
                 "phone": shop["phone"],
                 "prefix": shop["prefix"],
                 "nextSeq": shop["next_seq"],
-                "currency": shop["currency"],
-                "decimals": shop["decimals"],
+                "currency": "PHP",
+                "decimals": 2,
                 "vatRate": shop["vat_rate"],
                 "subscriptionPlan": shop["plan_code"].capitalize(),
                 "subscriptionStatus": shop["subscription_status"],
@@ -781,7 +788,8 @@ def handle_http_request(
             },
             "plans": plans,
             "shop": {
-                "name": shop["name"],
+                "name": shop.get("app_label") or shop["name"],
+                "appLabel": shop.get("app_label") or shop["name"],
                 "phone": shop["phone"],
                 "prefix": shop["prefix"],
                 "nextSeq": shop["next_seq"],
@@ -1065,11 +1073,35 @@ def handle_http_request(
                 )
             return json_resp(200, {"ok": True})
 
+        if method == "POST" and path == "/api/v1/admin/update-shop-branding":
+            shop_id = int(body.get("shop_id", 0))
+            app_label = (body.get("app_label") or "").strip()
+            owner_name = (body.get("owner_name") or "").strip()
+            prefix = (body.get("prefix") or "JB").strip().upper()[:10] or "JB"
+            if not shop_id or not app_label:
+                return json_resp(422, {"ok": False, "message": "Shop ID and Personalized App Label are required."})
+
+            with db_session() as db:
+                s = db.fetchone("SELECT * FROM shops WHERE id = ?", (shop_id,))
+                if not s:
+                    return json_resp(404, {"ok": False, "message": "Shop not found."})
+                final_owner = owner_name or s["owner_name"]
+                db.execute(
+                    "UPDATE shops SET app_label = ?, name = ?, owner_name = ?, prefix = ? WHERE id = ?",
+                    (app_label, app_label, final_owner, prefix, shop_id),
+                )
+                db.execute(
+                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_branding_updated', ?, ?)",
+                    (shop_id, f"App Label='{app_label}', Prefix='{prefix}-'", utc_now_iso()),
+                )
+            return json_resp(200, {"ok": True})
+
         if method == "POST" and path == "/api/v1/admin/register-shop":
             name = (body.get("name") or "").strip()
             owner_name = (body.get("owner_name") or "Shop Owner").strip()
             phone = (body.get("phone") or "").strip()
             pin = (body.get("password") or "1234").strip()
+            prefix = (body.get("prefix") or "JB").strip().upper()[:10] or "JB"
             currency = "PHP"
             plan_code = (body.get("plan_code") or "starter").strip().lower()
             if not name or not phone:
@@ -1077,6 +1109,7 @@ def handle_http_request(
 
             with db_session() as db:
                 shop = ensure_or_create_shop(db, phone, name, owner_name, currency, plan_code)
+                db.execute("UPDATE shops SET app_label = ?, name = ?, prefix = ? WHERE id = ?", (name, name, prefix, shop["id"]))
                 db.execute(
                     """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
                        VALUES (?, ?, ?, ?, 'owner', 1, ?)
@@ -1285,6 +1318,21 @@ async function shopAction(shopId, action) {
   fetchOverview(true);
 }
 
+async function saveShopBranding(shopId) {
+  const app_label = document.getElementById('sb-lbl-' + shopId).value.trim();
+  const owner_name = document.getElementById('sb-own-' + shopId).value.trim();
+  const prefix = document.getElementById('sb-pfx-' + shopId).value.trim();
+  if (!app_label) { alert('App Label cannot be empty.'); return; }
+  const res = await fetch('/api/v1/admin/update-shop-branding', {
+    method: 'POST', headers: authHeaders(),
+    body: JSON.stringify({ shop_id: shopId, app_label, owner_name, prefix })
+  });
+  if (res.ok) {
+    alert('Personalized App Label updated to "' + app_label + '" (' + (prefix || 'JB').toUpperCase() + '-)! The shop phone will update automatically within seconds.');
+    fetchOverview(true);
+  }
+}
+
 async function registerShop(ev) {
   ev.preventDefault();
   const payload = {
@@ -1292,6 +1340,7 @@ async function registerShop(ev) {
     owner_name: document.getElementById('ns-owner').value,
     phone: document.getElementById('ns-phone').value,
     password: document.getElementById('ns-pin').value,
+    prefix: document.getElementById('ns-prefix').value || 'JB',
     currency: 'PHP',
     plan_code: document.getElementById('ns-plan').value
   };
@@ -1380,13 +1429,20 @@ function renderRoot() {
           </table>
         </div>
         <div class="card">
-          <h3 style="margin-top:0">Subscribed Laundry Businesses</h3>
+          <h3 style="margin-top:0">Subscribed Laundry Businesses (Personalize App Name Label & Subscriptions)</h3>
           <table>
-            <thead><tr><th>Shop & Owner</th><th>Login Mobile</th><th>Plan & Status</th><th>Expires (+7d Grace)</th><th>Orders & Sales</th><th>Subscription Control</th></tr></thead>
+            <thead><tr><th>Personalized App Label & Owner</th><th>Order Prefix</th><th>Login Mobile</th><th>Plan & Status</th><th>Expires</th><th>Orders & Sales</th><th>Subscription Control</th></tr></thead>
             <tbody>
               ${d.shops.map(s => `
                 <tr>
-                  <td><b>${s.name}</b><br><span style="font-size:11px;color:#64748B">${s.owner_name}</span></td>
+                  <td>
+                    <input id="sb-lbl-${s.id}" value="${(s.app_label || s.name || '').replace(/"/g, '&quot;')}" style="width:180px;font-weight:700;margin-bottom:4px" title="Personalized App Label shown on Shop Phone"><br>
+                    <input id="sb-own-${s.id}" value="${(s.owner_name || '').replace(/"/g, '&quot;')}" style="width:180px;font-size:11px;padding:5px 8px" placeholder="Owner Name">
+                  </td>
+                  <td>
+                    <input id="sb-pfx-${s.id}" value="${(s.prefix || 'JB').replace(/"/g, '&quot;')}" style="width:62px;font-weight:700;text-transform:uppercase"><br>
+                    <button class="btn btn-primary" style="margin-top:4px" onclick="saveShopBranding(${s.id})">💾 Save Label</button>
+                  </td>
                   <td>${s.phone}</td>
                   <td>
                     <span class="badge ${s.subscription_status==='active'?'bg-green':(s.subscription_status==='expired_readonly'?'bg-amber':'bg-blue')}">${s.plan_code.toUpperCase()} · ${s.subscription_status.toUpperCase()}</span>
@@ -1411,8 +1467,9 @@ function renderRoot() {
         <h1 style="margin:0 0 16px">Onboard New Customer Shop & Edit Subscription Costs (PhP ₱)</h1>
         <div class="card">
           <h3 style="margin-top:0">Register & Activate New Laundry Business (PhP ₱)</h3>
-          <form onsubmit="registerShop(event)" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
-            <input id="ns-name" placeholder="Shop Name (e.g. JB CleanWash)" required>
+          <form onsubmit="registerShop(event)" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px">
+            <input id="ns-name" placeholder="Personalized App Label (e.g. Suds & Fold)" required>
+            <input id="ns-prefix" placeholder="Receipt Prefix (e.g. SF)" value="JB" maxlength="8" required>
             <input id="ns-owner" placeholder="Owner Full Name" required>
             <input id="ns-phone" placeholder="Login Mobile (e.g. 0917...)" required>
             <input id="ns-pin" placeholder="Initial Password / PIN" value="1234" required>

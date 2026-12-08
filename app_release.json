@@ -1,6 +1,6 @@
 {
-    "version_code":  2,
-    "version_name":  "1.0.2",
-    "release_notes":  "Added Walk-in Customer SMS option, PhP-only billing, and automatic cloud app update notifications.",
+    "version_code":  3,
+    "version_name":  "1.0.3",
+    "release_notes":  "Added personalized Shop App Name Label and Order Prefix synced live from Admin Panel.",
     "force_update":  false
 }
