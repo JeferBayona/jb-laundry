@@ -385,6 +385,11 @@ def init_db() -> None:
 
         db.execute(
             """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
+               VALUES ('trial', '14-Day Trial (Testing)', 0.000, 0.000, 0.00, 0.00, 2, 50, 50)
+               ON CONFLICT (code) DO NOTHING"""
+        )
+        db.execute(
+            """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
                VALUES ('starter', 'Starter Plan', 5.000, 50.000, 699.00, 6990.00, 2, 250, 100)
                ON CONFLICT (code) DO NOTHING"""
         )
@@ -525,7 +530,7 @@ def serialize_shop_payload(shop: dict[str, Any]) -> dict[str, Any]:
         "currency": "PHP",
         "decimals": 2,
         "vatRate": shop["vat_rate"],
-        "subscriptionPlan": shop["plan_code"].capitalize(),
+        "subscriptionPlan": "14-Day Trial" if shop["plan_code"] == "trial" else shop["plan_code"].capitalize(),
         "subscriptionStatus": shop["subscription_status"],
         "expiresAt": shop["expires_at"],
         "graceEndsAt": shop["grace_ends_at"],
@@ -562,15 +567,20 @@ def create_new_branch_shop(
             resolved_parent_id = int(existing_main["parent_shop_id"] or existing_main["id"])
 
     now = utc_now_iso()
-    exp = (utc_now() + timedelta(days=FREE_TRIAL_DAYS)).strftime("%Y-%m-%d")
-    grace = (utc_now() + timedelta(days=FREE_TRIAL_DAYS + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
+    clean_plan = (plan_code or "trial").strip().lower()
+    is_trial_plan = clean_plan == "trial"
+    duration_days = FREE_TRIAL_DAYS if is_trial_plan else 30
+    cycle = "trial" if is_trial_plan else "monthly"
+    sub_status = "trialing" if is_trial_plan else "active"
+    exp = (utc_now() + timedelta(days=duration_days)).strftime("%Y-%m-%d")
+    grace = (utc_now() + timedelta(days=duration_days + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
     clean_pfx = (prefix or "JB").strip().upper()[:10] or "JB"
     inserted = db.fetchone(
         """INSERT INTO shops (phone, owner_mobile, parent_shop_id, name, app_label, owner_name, prefix, next_seq, currency, decimals, vat_rate,
            is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1001, 'PHP', 2, 12.0, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1001, 'PHP', 2, 12.0, 1, ?, ?, ?, ?, ?, 1, ?)
            RETURNING id""",
-        (candidate_phone, base_mobile, resolved_parent_id, shop_name, shop_name, owner_name, clean_pfx, plan_code, exp, grace, now),
+        (candidate_phone, base_mobile, resolved_parent_id, shop_name, shop_name, owner_name, clean_pfx, clean_plan, cycle, sub_status, exp, grace, now),
     )
     return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
 
@@ -1009,7 +1019,7 @@ def handle_http_request(
             if existing_user and not verify_password(password, existing_user["password_hash"]):
                 return json_resp(422, {"ok": False, "message": "This mobile number already owns a shop. Enter your existing owner password to add another store branch under your account."})
 
-            shop = create_new_branch_shop(db, mobile, shop_name, owner_name, prefix="JB", plan_code="starter")
+            shop = create_new_branch_shop(db, mobile, shop_name, owner_name, prefix="JB", plan_code="trial")
             now = utc_now_iso()
             pw_hash = existing_user["password_hash"] if existing_user else hash_password(password)
             user_row = db.fetchone(
@@ -1793,7 +1803,7 @@ def handle_http_request(
             phone = clean_display_phone(body.get("phone") or "")
             pin = (body.get("password") or "1234").strip()
             prefix = (body.get("prefix") or "JB").strip().upper()[:10] or "JB"
-            plan_code = (body.get("plan_code") or "starter").strip().lower()
+            plan_code = (body.get("plan_code") or "trial").strip().lower()
             if not name or not phone:
                 return json_resp(422, {"ok": False, "message": "Shop name and phone are required."})
 
@@ -1830,20 +1840,28 @@ def handle_http_request(
                 elif action == "expire_readonly":
                     past = (utc_now() - timedelta(days=10)).strftime("%Y-%m-%d")
                     db.execute("UPDATE shops SET subscription_status = 'expired_readonly', expires_at = ?, grace_ends_at = ? WHERE id = ?", (past, past, shop_id))
+                elif action == "activate_trial":
+                    trial_exp = (utc_now() + timedelta(days=FREE_TRIAL_DAYS)).strftime("%Y-%m-%d")
+                    trial_grace = (utc_now() + timedelta(days=FREE_TRIAL_DAYS + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
+                    db.execute(
+                        "UPDATE shops SET plan_code = 'trial', billing_cycle = 'trial', subscription_status = 'trialing', expires_at = ?, grace_ends_at = ?, is_active = 1 WHERE id = ?",
+                        (trial_exp, trial_grace, shop_id),
+                    )
                 elif action in ("renew_monthly", "renew_annual"):
                     cycle = "annual" if action == "renew_annual" else "monthly"
                     days = 365 if cycle == "annual" else 30
                     new_exp = (utc_now() + timedelta(days=days)).strftime("%Y-%m-%d")
                     new_grace = (utc_now() + timedelta(days=days + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
-                    plan = db.fetchone("SELECT * FROM plans WHERE code = ?", (s["plan_code"],)) or {"monthly_php": 699.0, "annual_php": 6990.0}
+                    paid_plan_code = "starter" if s["plan_code"] == "trial" else s["plan_code"]
+                    plan = db.fetchone("SELECT * FROM plans WHERE code = ?", (paid_plan_code,)) or {"monthly_php": 699.0, "annual_php": 6990.0}
                     amt = float(plan["annual_php"] if cycle == "annual" else plan["monthly_php"])
                     db.execute(
-                        "UPDATE shops SET subscription_status = 'active', billing_cycle = ?, expires_at = ?, grace_ends_at = ?, currency = 'PHP', decimals = 2, is_active = 1 WHERE id = ?",
-                        (cycle, new_exp, new_grace, shop_id),
+                        "UPDATE shops SET plan_code = ?, subscription_status = 'active', billing_cycle = ?, expires_at = ?, grace_ends_at = ?, currency = 'PHP', decimals = 2, is_active = 1 WHERE id = ?",
+                        (paid_plan_code, cycle, new_exp, new_grace, shop_id),
                     )
                     db.execute(
                         "INSERT INTO subscription_payments (shop_id, plan_code, billing_cycle, currency, amount, reference, paid_at) VALUES (?, ?, ?, 'PHP', ?, ?, ?)",
-                        (shop_id, s["plan_code"], cycle, amt, f"SUB-{int(time.time())}", now),
+                        (shop_id, paid_plan_code, cycle, amt, f"SUB-{int(time.time())}", now),
                     )
                 db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', ?, ?, ?)", (shop_id, f"shop.{action}", s["name"], now))
             return json_resp(200, {"ok": True})
@@ -2277,6 +2295,7 @@ function renderRoot() {
                       <button class="btn btn-rose" onclick="openDeleteShopModal(${s.id})">🗑️ Delete</button>
                     </div>
                     <div style="display:flex;flex-wrap:wrap;gap:4px">
+                      <button class="btn" style="background:#E0F2FE;color:#0369A1;border-color:#BAE6FD" onclick="shopAction(${s.id}, 'activate_trial')" title="Set 14-Day Testing Trial">🧪 14d Trial</button>
                       <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_monthly')">+1 Mo</button>
                       <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_annual')">+1 Yr</button>
                       <button class="btn" onclick="shopAction(${s.id}, 'expire_readonly')">Expire</button>
@@ -2300,7 +2319,7 @@ function renderRoot() {
             <input id="ns-owner" placeholder="Owner Full Name" required>
             <input id="ns-phone" placeholder="Login Mobile (e.g. 0917...)" required>
             <input id="ns-pin" placeholder="Initial Password / PIN" value="1234" required>
-            <select id="ns-plan">${d.plans.map(p => `<option value="${p.code}">${p.name} (₱${p.monthly_php.toFixed(2)}/mo)</option>`).join('')}</select>
+            <select id="ns-plan">${d.plans.map(p => `<option value="${p.code}">${p.code === 'trial' ? `${p.name} — Free 14 Days` : `${p.name} (₱${p.monthly_php.toFixed(2)}/mo)`}</option>`).join('')}</select>
             <button class="btn btn-primary" type="submit" style="padding:10px">＋ Create Shop Account</button>
           </form>
         </div>
@@ -2487,7 +2506,7 @@ function renderEditShopModalHtml(d) {
           <div>
             <label class="adm-lbl">Subscription Plan</label>
             <select id="ed-plan" style="width:100%">
-              ${d.plans.map(p => `<option value="${p.code}" ${s.plan_code === p.code ? 'selected' : ''}>${p.name} (₱${Number(p.monthly_php).toFixed(2)}/mo)</option>`).join('')}
+              ${d.plans.map(p => `<option value="${p.code}" ${s.plan_code === p.code ? 'selected' : ''}>${p.code === 'trial' ? `${p.name} — Free 14 Days` : `${p.name} (₱${Number(p.monthly_php).toFixed(2)}/mo)`}</option>`).join('')}
             </select>
           </div>
           <div>
