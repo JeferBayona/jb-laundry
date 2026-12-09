@@ -1,6 +1,6 @@
 {
-    "version_code":  6,
-    "version_name":  "1.0.6",
-    "release_notes":  "Fixed Summary of Orders export to save \u0026 share genuine Excel (.xlsx) files with styled columns.",
+    "version_code":  7,
+    "version_name":  "1.0.7",
+    "release_notes":  "True in-app Native Android Auto-Updater (direct Package Installer) \u0026 zero-touch automatic Cloud Sync whenever internet is available.",
     "force_update":  false
 }

@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 6 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.6" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 7 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.7" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -189,7 +189,7 @@
       payFull: "Full Paid",
       payPartial: "Partial",
       payLater: "Pay Later",
-      synced: "Cloud Synced",
+      synced: "Auto-Synced",
       offlineQ: "Offline Queue",
       readOnlyMsg: "Subscription Expired — Read-Only Mode active. Historical invoices and Excel export remain open. Renew in Settings to create new bills."
     }
@@ -510,7 +510,7 @@
             delete __nativeHttpWaiters[reqId];
             reject(new Error("Request timeout"));
           }
-        }, 28000);
+        }, 50000);
         try {
           window.JBAndroid.httpRequestAsync(
             reqId,
@@ -593,14 +593,29 @@
     } catch (e) {}
   };
 
+  function isOnlineNow() {
+    try {
+      if (window.JBAndroid && window.JBAndroid.isNetworkConnected) {
+        return !!window.JBAndroid.isNetworkConnected();
+      }
+    } catch (e) {}
+    return typeof navigator.onLine === "boolean" ? navigator.onLine : true;
+  }
+
   window.__onNativeNetworkOnline = function() {
-    checkForAppUpdate(false);
     tryCloudSync(false);
+    checkForAppUpdate(false);
   };
 
   async function checkForAppUpdate(manualCheck) {
-    const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
-    if (!online) {
+    // On Android APK, MainActivity runs native periodic + network-callback OTA checks & native in-app installer
+    if (window.JBAndroid && window.JBAndroid.checkForUpdateNow) {
+      if (manualCheck) {
+        window.JBAndroid.checkForUpdateNow();
+      }
+      return;
+    }
+    if (!isOnlineNow()) {
       if (manualCheck) toast("Connect to the internet to check for app updates.");
       return;
     }
@@ -624,6 +639,7 @@
 
   let cloudConnected = false;
   let syncInFlight = false;
+  let syncFollowUpNeeded = false;
 
   function isMultiStoreOwner() {
     return !!(state.currentUser && state.currentUser.role === "owner" && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
@@ -766,25 +782,54 @@
       client_timestamp: new Date().toISOString(),
       payload: payload
     });
+    persist();
     tryCloudSync(false);
   }
 
   async function tryCloudSync(manualTrigger) {
+    if (!state.currentUser && !manualTrigger) return;
     const base = getActiveApiBase();
-    if (!base || syncInFlight) return;
-    state.shop.apiBaseUrl = base;
-    const online = window.JBAndroid && window.JBAndroid.isNetworkConnected ? window.JBAndroid.isNetworkConnected() : navigator.onLine;
-    if (!online) {
-      cloudConnected = false;
-      if (manualTrigger) toast("Offline — queued locally (" + state.syncQueue.length + " pending).");
+    if (!base) return;
+    if (syncInFlight) {
+      syncFollowUpNeeded = true;
       return;
+    }
+    state.shop.apiBaseUrl = base;
+    if (!isOnlineNow()) {
+      if (cloudConnected) {
+        cloudConnected = false;
+        const tag = document.activeElement ? document.activeElement.tagName : "";
+        if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") render();
+      }
+      if (manualTrigger) toast("Offline — saved locally & will auto-sync as soon as internet connects (" + state.syncQueue.length + " queued).");
+      return;
+    }
+
+    // Auto-recover any local unsynced orders not yet in syncQueue
+    if (Array.isArray(state.orders) && state.orders.length > 0) {
+      const queuedOrderIds = new Set(
+        (state.syncQueue || []).filter(op => op.entity_type === "order").map(op => op.entity_client_uuid)
+      );
+      state.orders.forEach(ord => {
+        if (ord && ord.synced === false && !queuedOrderIds.has(ord.id)) {
+          state.syncQueue.push({
+            operation_uuid: "op-auto-" + ord.id,
+            entity_type: "order",
+            entity_client_uuid: ord.id,
+            action: "create",
+            client_timestamp: ord.orderedAt || new Date().toISOString(),
+            payload: ord
+          });
+        }
+      });
     }
 
     syncInFlight = true;
     let changed = false;
     try {
-      // 1. Push any queued local offline/online operations
+      // 1. Push any queued local offline/online operations automatically
       if (state.syncQueue.length > 0) {
+        const opsBatch = state.syncQueue.slice();
         const pushHeaders = {
           "Content-Type": "application/json",
           "Accept": "application/json",
@@ -801,7 +846,7 @@
             shop_phone: state.shop.phone || "+639171234567",
             shop_name: state.shop.name,
             currency: state.shop.currency,
-            operations: state.syncQueue
+            operations: opsBatch
           })
         });
 
@@ -814,7 +859,10 @@
         } else if (pushRes.status === 403) {
           if (manualTrigger) toast("Shop account suspended by JB Technologies Admin.");
         } else if (pushRes.ok) {
-          state.syncQueue = [];
+          const pushedUuids = new Set(opsBatch.map(op => op.operation_uuid));
+          state.syncQueue = state.syncQueue.filter(op => !pushedUuids.has(op.operation_uuid));
+          state.orders.forEach(ord => { if (ord) ord.synced = true; });
+          saveCurrentStoreVault();
           changed = true;
           if (manualTrigger) toast("Synced with JB Laundry Cloud!");
         }
@@ -835,7 +883,7 @@
         const pull = await pullRes.json();
         if (!cloudConnected) { cloudConnected = true; changed = true; }
 
-        if (pull.app_release && evaluateRemoteRelease(pull.app_release, false)) {
+        if (pull.app_release && !(window.JBAndroid && window.JBAndroid.checkForUpdateNow) && evaluateRemoteRelease(pull.app_release, false)) {
           changed = true;
         }
 
@@ -961,11 +1009,16 @@
     } finally {
       syncInFlight = false;
       if (changed) {
+        saveCurrentStoreVault();
         persist();
         const tag = document.activeElement ? document.activeElement.tagName : "";
         if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
           render();
         }
+      }
+      if (syncFollowUpNeeded || (state.syncQueue.length > 0 && isOnlineNow() && cloudConnected)) {
+        syncFollowUpNeeded = false;
+        setTimeout(function() { tryCloudSync(false); }, 150);
       }
     }
   }
@@ -1284,8 +1337,12 @@
           '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · ' + escapeHtml(state.shop.prefix || 'JB') + '- · PhP (₱) · v' + escapeHtml(getInstalledVersionName()) + '</div>' +
         '</div>' +
         '<div class="row">' +
-          '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now">' +
-            (pendingQ === 0 && cloudConnected ? '🟢 ' + t("synced") : (pendingQ === 0 ? '⚪ Local Ready (Tap Sync)' : '🟠 ' + t("offlineQ") + ' (' + pendingQ + ')')) +
+          '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now" title="Automatic Cloud Sync Status">' +
+            (pendingQ === 0 && cloudConnected
+              ? '🟢 ' + t("synced")
+              : (isOnlineNow()
+                  ? ('🔄 Auto-Syncing' + (pendingQ > 0 ? ' (' + pendingQ + ')' : '') + '...')
+                  : ('🟠 Offline' + (pendingQ > 0 ? ' (' + pendingQ + ' queued)' : '')))) +
           '</button>' +
         '</div>' +
       '</div>' +
@@ -1879,7 +1936,7 @@
         '<div class="row-between">' +
           '<div>' +
             '<strong>App Version & Auto-Update</strong>' +
-            '<div style="font-size:12px;color:var(--slate-500);margin-top:3px">Installed: <b>v' + escapeHtml(JB_BUILD_CONFIG.versionName) + ' (Build #' + JB_BUILD_CONFIG.versionCode + ')</b></div>' +
+            '<div style="font-size:12px;color:var(--slate-500);margin-top:3px">Installed: <b>v' + escapeHtml(getInstalledVersionName()) + ' (Build #' + getInstalledVersionCode() + ')</b></div>' +
           '</div>' +
           '<button class="btn btn-outline btn-sm" id="btn-check-update">🔄 Check for Updates</button>' +
         '</div>' +
@@ -2374,7 +2431,7 @@
           "\nBalance: " + fmtMoney(order.balanceDue) +
           "\nReady: " + order.expectedDate.slice(0, 10) +
           "\nThank you!";
-        openSmsComposer(order.customerMobile, smsText);
+        setTimeout(function() { openSmsComposer(order.customerMobile, smsText); }, 350);
       }
     };
 
@@ -2665,9 +2722,9 @@
   checkForAppUpdate(false);
   tryCloudSync(false);
   setInterval(function() {
-    checkForAppUpdate(false);
     tryCloudSync(false);
-  }, 8000);
+    checkForAppUpdate(false);
+  }, 5000);
 })();
 </script>
 </body>

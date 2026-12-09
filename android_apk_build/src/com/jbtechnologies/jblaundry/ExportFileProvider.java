@@ -67,8 +67,14 @@ public class ExportFileProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         String seg = uri != null ? uri.getLastPathSegment() : "";
-        if (seg != null && seg.toLowerCase().endsWith(".xlsx")) {
-            return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        if (seg != null) {
+            String lower = seg.toLowerCase();
+            if (lower.endsWith(".xlsx")) {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            }
+            if (lower.endsWith(".apk")) {
+                return "application/vnd.android.package-archive";
+            }
         }
         return "application/octet-stream";
     }

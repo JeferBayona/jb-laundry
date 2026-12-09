@@ -1,9 +1,12 @@
 package com.jbtechnologies.jblaundry;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.ProgressDialog;
 import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.database.Cursor;
@@ -19,10 +22,13 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
 import android.view.Window;
@@ -51,8 +57,27 @@ public class MainActivity extends Activity {
     private WebView webView;
     private LocalSqliteStore sqliteStore;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean pageLoaded = false;
-    private volatile String pendingNativeReleaseJson = null;
+    private volatile boolean activityVisible = false;
+    private volatile boolean otaCheckInFlight = false;
+    private volatile boolean apkDownloadInFlight = false;
+    private volatile int dismissedNativeUpdateCode = 0;
+    private volatile int activeDialogUpdateCode = 0;
+    private AlertDialog activeUpdateDialog = null;
+    private volatile String pendingInstallApkUrl = null;
+    private volatile String pendingInstallVersionName = null;
+
+    private final Runnable periodicOtaAndSyncWatcher = new Runnable() {
+        @Override
+        public void run() {
+            if (activityVisible) {
+                triggerNativeOtaCheck(false);
+                notifyJsNetworkOnline();
+                mainHandler.postDelayed(this, 15000);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -94,21 +119,23 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 pageLoaded = true;
-                if (pendingNativeReleaseJson != null) {
-                    deliverNativeReleaseToJs(pendingNativeReleaseJson);
-                }
-                triggerNativeOtaCheck();
+                triggerNativeOtaCheck(false);
+                notifyJsNetworkOnline();
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:") || url.contains("/download-apk") || url.endsWith(".apk"))) {
+                if (url != null && (url.contains("/download-apk") || url.endsWith(".apk"))) {
+                    startInAppApkUpdate(url, "Latest");
+                    return true;
+                }
+                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:"))) {
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         startActivity(intent);
                     } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "Unable to open external app or browser.", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "Unable to open external app.", Toast.LENGTH_SHORT).show();
                     }
                     return true;
                 }
@@ -125,8 +152,31 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        triggerNativeOtaCheck();
+        activityVisible = true;
+        mainHandler.removeCallbacks(periodicOtaAndSyncWatcher);
+        mainHandler.postDelayed(periodicOtaAndSyncWatcher, 12000);
+
+        // If user just returned from granting "Install unknown apps" permission, resume APK download & install automatically!
+        if (pendingInstallApkUrl != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (getPackageManager().canRequestPackageInstalls()) {
+                final String urlToInstall = pendingInstallApkUrl;
+                final String verToInstall = pendingInstallVersionName != null ? pendingInstallVersionName : "Latest";
+                pendingInstallApkUrl = null;
+                pendingInstallVersionName = null;
+                startInAppApkUpdate(urlToInstall, verToInstall);
+                return;
+            }
+        }
+
+        triggerNativeOtaCheck(false);
         notifyJsNetworkOnline();
+    }
+
+    @Override
+    protected void onPause() {
+        activityVisible = false;
+        mainHandler.removeCallbacks(periodicOtaAndSyncWatcher);
+        super.onPause();
     }
 
     private void registerRealtimeNetworkListener() {
@@ -136,8 +186,14 @@ public class MainActivity extends Activity {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    triggerNativeOtaCheck();
-                    notifyJsNetworkOnline();
+                    scheduleReconnectBursts();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+                    if (networkCapabilities != null && networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        notifyJsNetworkOnline();
+                    }
                 }
             };
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -152,6 +208,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void scheduleReconnectBursts() {
+        triggerNativeOtaCheck(false);
+        notifyJsNetworkOnline();
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                triggerNativeOtaCheck(false);
+                notifyJsNetworkOnline();
+            }
+        }, 1800);
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                notifyJsNetworkOnline();
+            }
+        }, 5000);
+    }
+
     private void notifyJsNetworkOnline() {
         if (!pageLoaded || webView == null) return;
         runOnUiThread(new Runnable() {
@@ -164,20 +238,67 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void deliverNativeReleaseToJs(final String releaseJson) {
-        if (!pageLoaded || webView == null || releaseJson == null) return;
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (webView != null) {
-                    String quoted = JSONObject.quote(releaseJson);
-                    webView.evaluateJavascript("window.__onNativeUpdateJson && window.__onNativeUpdateJson(" + quoted + ")", null);
-                }
+    private int getInstalledVersionCodeInternal() {
+        try {
+            PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= 28) {
+                return (int) pInfo.getLongVersionCode();
             }
-        });
+            return pInfo.versionCode;
+        } catch (Exception e) {
+            return 1;
+        }
     }
 
-    private void triggerNativeOtaCheck() {
+    private String getInstalledVersionNameInternal() {
+        try {
+            PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pInfo.versionName != null ? pInfo.versionName : "1.0.0";
+        } catch (Exception e) {
+            return "1.0.0";
+        }
+    }
+
+    private boolean checkNetworkOnline() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            } else {
+                NetworkInfo info = cm.getActiveNetworkInfo();
+                return info != null && info.isConnected();
+            }
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private void triggerNativeOtaCheck(final boolean manualCheck) {
+        if (otaCheckInFlight && !manualCheck) return;
+        if (!checkNetworkOnline()) {
+            if (manualCheck) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(MainActivity.this, "Connect to Wi-Fi or Mobile Data to check for updates.", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+            return;
+        }
+        otaCheckInFlight = true;
+        if (manualCheck) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(MainActivity.this, "Checking JB Laundry Cloud for updates...", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -185,24 +306,268 @@ public class MainActivity extends Activity {
                 try {
                     URL url = new URL(CLOUD_ORIGIN + "/api/v1/app-version?t=" + System.currentTimeMillis());
                     conn = (HttpURLConnection) url.openConnection();
+                    conn.setInstanceFollowRedirects(true);
                     conn.setRequestMethod("GET");
-                    conn.setConnectTimeout(20000);
-                    conn.setReadTimeout(25000);
+                    conn.setConnectTimeout(30000);
+                    conn.setReadTimeout(45000);
                     conn.setUseCaches(false);
                     conn.setRequestProperty("Accept", "application/json");
                     conn.setRequestProperty("Cache-Control", "no-cache");
                     int code = conn.getResponseCode();
                     if (code >= 200 && code < 300) {
                         String body = readStream(conn.getInputStream());
-                        pendingNativeReleaseJson = body;
-                        deliverNativeReleaseToJs(body);
+                        JSONObject rel = new JSONObject(body);
+                        final int remoteCode = rel.optInt("version_code", 0);
+                        final String remoteName = rel.optString("version_name", "1.0." + remoteCode);
+                        final String notes = rel.optString("release_notes", "New features and improvements are ready to install.");
+                        final boolean force = rel.optBoolean("force_update", false);
+                        final String dlPath = rel.optString("download_path", "/download-apk?v=" + remoteCode);
+                        final String fullApkUrl = dlPath.startsWith("http") ? dlPath : (CLOUD_ORIGIN + dlPath);
+                        final int installedCode = getInstalledVersionCodeInternal();
+
+                        if (remoteCode > installedCode) {
+                            if (manualCheck || force || dismissedNativeUpdateCode < remoteCode) {
+                                showNativeUpdateDialog(remoteCode, remoteName, notes, force, fullApkUrl);
+                            }
+                        } else if (manualCheck) {
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    Toast.makeText(
+                                            MainActivity.this,
+                                            "You are on the latest version (v" + getInstalledVersionNameInternal() + " · Build #" + installedCode + ")!",
+                                            Toast.LENGTH_LONG
+                                    ).show();
+                                }
+                            });
+                        }
+                    } else if (manualCheck) {
+                        final int fCode = code;
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(MainActivity.this, "Update server returned HTTP " + fCode, Toast.LENGTH_SHORT).show();
+                            }
+                        });
                     }
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    if (manualCheck) {
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(MainActivity.this, "Cloud server is waking up — please wait 10s and try again.", Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
                 } finally {
+                    otaCheckInFlight = false;
                     if (conn != null) conn.disconnect();
                 }
             }
         }).start();
+    }
+
+    private void showNativeUpdateDialog(final int remoteCode, final String remoteName, final String notes, final boolean forceUpdate, final String apkUrl) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || apkDownloadInFlight) return;
+                if (activeUpdateDialog != null && activeUpdateDialog.isShowing() && activeDialogUpdateCode == remoteCode) {
+                    return;
+                }
+                if (activeUpdateDialog != null && activeUpdateDialog.isShowing()) {
+                    try { activeUpdateDialog.dismiss(); } catch (Exception ignored) {}
+                }
+
+                activeDialogUpdateCode = remoteCode;
+                AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this);
+                builder.setTitle("New Update Available (v" + remoteName + ")");
+                builder.setMessage(
+                        "A new JB Laundry update (Build #" + remoteCode + ") is ready to install!\n\n" +
+                        "What's New:\n" + notes + "\n\n" +
+                        "All your laundry orders, customers, and login stay safely saved."
+                );
+                builder.setCancelable(!forceUpdate);
+                builder.setPositiveButton("Update Now", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        startInAppApkUpdate(apkUrl, remoteName);
+                    }
+                });
+                if (!forceUpdate) {
+                    builder.setNegativeButton("Remind Me Later", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            dismissedNativeUpdateCode = remoteCode;
+                            dialog.dismiss();
+                        }
+                    });
+                }
+                activeUpdateDialog = builder.create();
+                activeUpdateDialog.show();
+            }
+        });
+    }
+
+    private void startInAppApkUpdate(final String apkUrl, final String versionName) {
+        if (apkUrl == null || apkUrl.trim().isEmpty() || apkDownloadInFlight) return;
+
+        // On Android 8.0+ (API 26+), request 1-time permission to install in-app APK updates seamlessly
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApkUrl = apkUrl;
+            pendingInstallVersionName = versionName;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Allow One-Time Auto-Update Permission")
+                            .setMessage("Tap 'Allow' on the next screen to let JB Laundry install updates automatically inside the app, then press Back — your update will install right away!")
+                            .setCancelable(true)
+                            .setPositiveButton("Continue", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int w) {
+                                    try {
+                                        Intent permIntent = new Intent(
+                                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                Uri.parse("package:" + getPackageName())
+                                        );
+                                        startActivity(permIntent);
+                                    } catch (Exception e) {
+                                        fallbackBrowserDownload(apkUrl);
+                                    }
+                                }
+                            })
+                            .setNegativeButton("Download via Browser", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int w) {
+                                    pendingInstallApkUrl = null;
+                                    fallbackBrowserDownload(apkUrl);
+                                }
+                            })
+                            .show();
+                }
+            });
+            return;
+        }
+
+        apkDownloadInFlight = true;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                final ProgressDialog progress = new ProgressDialog(MainActivity.this);
+                progress.setTitle("Updating JB Laundry (v" + versionName + ")");
+                progress.setMessage("Downloading update from JB Cloud...");
+                progress.setIndeterminate(false);
+                progress.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+                progress.setMax(100);
+                progress.setCancelable(false);
+                progress.show();
+
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        HttpURLConnection conn = null;
+                        try {
+                            String sep = apkUrl.contains("?") ? "&" : "?";
+                            URL url = new URL(apkUrl + sep + "ts=" + System.currentTimeMillis());
+                            conn = (HttpURLConnection) url.openConnection();
+                            conn.setInstanceFollowRedirects(true);
+                            conn.setRequestMethod("GET");
+                            conn.setConnectTimeout(30000);
+                            conn.setReadTimeout(60000);
+                            conn.setUseCaches(false);
+                            conn.setRequestProperty("Cache-Control", "no-cache");
+
+                            int status = conn.getResponseCode();
+                            if (status < 200 || status >= 300) {
+                                throw new Exception("HTTP " + status);
+                            }
+
+                            int totalLen = conn.getContentLength();
+                            File exportDir = new File(getCacheDir(), "exports");
+                            if (!exportDir.exists()) exportDir.mkdirs();
+                            final File outApk = new File(exportDir, "JBLaundry-update.apk");
+                            if (outApk.exists()) outApk.delete();
+
+                            InputStream is = conn.getInputStream();
+                            FileOutputStream fos = new FileOutputStream(outApk);
+                            byte[] buf = new byte[8192];
+                            int read;
+                            int downloaded = 0;
+                            byte first0 = 0;
+                            byte first1 = 0;
+                            boolean capturedMagic = false;
+
+                            while ((read = is.read(buf)) != -1) {
+                                if (!capturedMagic && read >= 2) {
+                                    first0 = buf[0];
+                                    first1 = buf[1];
+                                    capturedMagic = true;
+                                }
+                                fos.write(buf, 0, read);
+                                downloaded += read;
+                                if (totalLen > 0) {
+                                    final int pct = Math.min(100, (int) ((downloaded * 100L) / totalLen));
+                                    runOnUiThread(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (progress.isShowing()) progress.setProgress(pct);
+                                        }
+                                    });
+                                }
+                            }
+                            fos.flush();
+                            fos.close();
+                            is.close();
+
+                            if (downloaded < 10000 || first0 != 0x50 || first1 != 0x4B) {
+                                throw new Exception("Downloaded package incomplete");
+                            }
+
+                            final Uri apkUri = Uri.parse("content://" + ExportFileProvider.AUTHORITY + "/JBLaundry-update.apk");
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try { if (progress.isShowing()) progress.dismiss(); } catch (Exception ignored) {}
+                                    try {
+                                        Intent install = new Intent(Intent.ACTION_VIEW);
+                                        install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                                        install.setClipData(ClipData.newRawUri("JBLaundry-update.apk", apkUri));
+                                        install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                        install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                        startActivity(install);
+                                    } catch (Exception installErr) {
+                                        fallbackBrowserDownload(apkUrl);
+                                    }
+                                }
+                            });
+                        } catch (final Exception e) {
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try { if (progress.isShowing()) progress.dismiss(); } catch (Exception ignored) {}
+                                    Toast.makeText(MainActivity.this, "Direct download failed (" + e.getMessage() + ") — opening browser installer...", Toast.LENGTH_LONG).show();
+                                    fallbackBrowserDownload(apkUrl);
+                                }
+                            });
+                        } finally {
+                            apkDownloadInFlight = false;
+                            if (conn != null) conn.disconnect();
+                        }
+                    }
+                }).start();
+            }
+        });
+    }
+
+    private void fallbackBrowserDownload(String apkUrl) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(MainActivity.this, "Unable to open update URL.", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private static String readStream(InputStream is) throws Exception {
@@ -229,34 +594,22 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public int getInstalledVersionCode() {
-            try {
-                PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-                return pInfo.versionCode;
-            } catch (Exception e) {
-                return 1;
-            }
+            return getInstalledVersionCodeInternal();
         }
 
         @JavascriptInterface
         public String getInstalledVersionName() {
-            try {
-                PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-                return pInfo.versionName != null ? pInfo.versionName : "1.0.0";
-            } catch (Exception e) {
-                return "1.0.0";
-            }
+            return getInstalledVersionNameInternal();
         }
 
         @JavascriptInterface
         public boolean isNetworkConnected() {
-            try {
-                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-                if (cm == null) return false;
-                NetworkInfo info = cm.getActiveNetworkInfo();
-                return info != null && info.isConnected();
-            } catch (Exception e) {
-                return true;
-            }
+            return checkNetworkOnline();
+        }
+
+        @JavascriptInterface
+        public void checkForUpdateNow() {
+            triggerNativeOtaCheck(true);
         }
 
         @JavascriptInterface
@@ -271,9 +624,10 @@ public class MainActivity extends Activity {
                     try {
                         URL url = new URL(urlStr);
                         conn = (HttpURLConnection) url.openConnection();
+                        conn.setInstanceFollowRedirects(true);
                         conn.setRequestMethod(method == null || method.isEmpty() ? "GET" : method);
-                        conn.setConnectTimeout(20000);
-                        conn.setReadTimeout(25000);
+                        conn.setConnectTimeout(30000);
+                        conn.setReadTimeout(45000);
                         conn.setUseCaches(false);
                         conn.setRequestProperty("Cache-Control", "no-cache");
 
@@ -351,14 +705,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void downloadApkUpdate(String apkUrl) {
-            try {
-                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl));
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(intent);
-                showToast("Downloading JB Laundry update — tap Open/Update when finished.");
-            } catch (Exception e) {
-                showToast("Unable to start update download: " + e.getMessage());
-            }
+            startInAppApkUpdate(apkUrl, "Latest");
         }
 
         @JavascriptInterface
@@ -401,7 +748,6 @@ public class MainActivity extends Activity {
                 byte[] xlsxBytes = Base64.decode(base64Xlsx, Base64.DEFAULT);
                 String mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
-                // 1. Save directly to user's Downloads folder on Android 10+ (API 29+) without needing runtime permissions
                 boolean savedToDownloads = false;
                 if (Build.VERSION.SDK_INT >= 29) {
                     try {
@@ -436,7 +782,6 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                // 2. Write export file to ExportFileProvider cache dir so Share/Open sheet works across Android 7-15
                 File exportDir = new File(getCacheDir(), "exports");
                 if (!exportDir.exists()) exportDir.mkdirs();
                 File cacheFile = new File(exportDir, cleanName);
@@ -557,6 +902,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacks(periodicOtaAndSyncWatcher);
         try {
             if (networkCallback != null) {
                 ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
