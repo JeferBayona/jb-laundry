@@ -349,6 +349,7 @@ def init_db() -> None:
         if IS_POSTGRES:
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS app_label TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS owner_mobile TEXT")
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS parent_shop_id INTEGER")
         else:
             cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
             if "grace_ends_at" not in cols:
@@ -357,8 +358,21 @@ def init_db() -> None:
                 db.execute("ALTER TABLE shops ADD COLUMN app_label TEXT")
             if "owner_mobile" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN owner_mobile TEXT")
+            if "parent_shop_id" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN parent_shop_id INTEGER")
         db.execute("UPDATE shops SET app_label = name WHERE app_label IS NULL OR app_label = ''")
         db.execute("UPDATE shops SET owner_mobile = phone WHERE owner_mobile IS NULL OR owner_mobile = ''")
+
+        # Auto-backfill parent_shop_id so additional stores under the same owner mobile nest under their Main Store
+        all_existing_shops = db.fetchall("SELECT id, phone, owner_mobile, parent_shop_id FROM shops ORDER BY id ASC")
+        first_main_by_owner: dict[str, int] = {}
+        for sh in all_existing_shops:
+            om_key = (sh.get("owner_mobile") or sh["phone"] or "").split("#", 1)[0].strip()
+            sid_val = int(sh["id"])
+            if om_key not in first_main_by_owner:
+                first_main_by_owner[om_key] = sid_val
+            elif sh.get("parent_shop_id") is None:
+                db.execute("UPDATE shops SET parent_shop_id = ? WHERE id = ?", (first_main_by_owner[om_key], sid_val))
 
         db.execute(
             """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
@@ -409,9 +423,9 @@ def init_db() -> None:
             exp = (utc_now() + timedelta(days=30)).strftime("%Y-%m-%d")
             grace = (utc_now() + timedelta(days=37)).strftime("%Y-%m-%d")
             shop_row = db.fetchone(
-                """INSERT INTO shops (phone, name, owner_name, prefix, next_seq, currency, decimals, vat_rate,
+                """INSERT INTO shops (phone, owner_mobile, name, app_label, owner_name, prefix, next_seq, currency, decimals, vat_rate,
                    is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
-                   VALUES ('+639171234567', 'LaundryExpress POS', 'Shop Owner', 'JB', 1001, 'PHP', 2, 12.0,
+                   VALUES ('+639171234567', '+639171234567', 'LaundryExpress POS', 'LaundryExpress POS', 'Shop Owner', 'JB', 1001, 'PHP', 2, 12.0,
                            1, 'standard', 'monthly', 'active', ?, ?, 1, ?)
                    RETURNING id""",
                 (exp, grace, now),
@@ -493,6 +507,7 @@ def create_new_branch_shop(
     owner_name: str = "Shop Owner",
     prefix: str = "JB",
     plan_code: str = "starter",
+    parent_shop_id: int | None = None,
 ) -> dict[str, Any]:
     base_mobile = clean_display_phone(owner_mobile or "+639171234567")
     candidate_phone = base_mobile
@@ -501,16 +516,29 @@ def create_new_branch_shop(
         candidate_phone = f"{base_mobile}#B{branch_idx}"
         branch_idx += 1
 
+    resolved_parent_id: int | None = None
+    if parent_shop_id:
+        p_row = db.fetchone("SELECT id, parent_shop_id FROM shops WHERE id = ?", (parent_shop_id,))
+        if p_row:
+            resolved_parent_id = int(p_row["parent_shop_id"] or p_row["id"])
+    if resolved_parent_id is None:
+        existing_main = db.fetchone(
+            "SELECT id, parent_shop_id FROM shops WHERE (owner_mobile = ? OR phone = ?) ORDER BY id ASC",
+            (base_mobile, base_mobile),
+        )
+        if existing_main:
+            resolved_parent_id = int(existing_main["parent_shop_id"] or existing_main["id"])
+
     now = utc_now_iso()
     exp = (utc_now() + timedelta(days=FREE_TRIAL_DAYS)).strftime("%Y-%m-%d")
     grace = (utc_now() + timedelta(days=FREE_TRIAL_DAYS + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
     clean_pfx = (prefix or "JB").strip().upper()[:10] or "JB"
     inserted = db.fetchone(
-        """INSERT INTO shops (phone, owner_mobile, name, app_label, owner_name, prefix, next_seq, currency, decimals, vat_rate,
+        """INSERT INTO shops (phone, owner_mobile, parent_shop_id, name, app_label, owner_name, prefix, next_seq, currency, decimals, vat_rate,
            is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1001, 'PHP', 2, 12.0, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1001, 'PHP', 2, 12.0, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
            RETURNING id""",
-        (candidate_phone, base_mobile, shop_name, shop_name, owner_name, clean_pfx, plan_code, exp, grace, now),
+        (candidate_phone, base_mobile, resolved_parent_id, shop_name, shop_name, owner_name, clean_pfx, plan_code, exp, grace, now),
     )
     return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
 
@@ -1030,12 +1058,14 @@ def handle_http_request(
                     shop = next((s for s in accessible if int(s["id"]) == int(claims["shop_id"])), None)
                 if not shop and accessible:
                     shop = accessible[0]
+                if not shop:
+                    return json_resp(403, {"ok": False, "code": "SHOP_DELETED", "message": "This store has been removed by the Administrator."})
             else:
                 shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (req_shop_id,)) if req_shop_id else None
                 if not shop:
                     shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
-            if not shop:
-                shop = ensure_or_create_shop(db, shop_phone)
+                if not shop:
+                    shop = ensure_or_create_shop(db, shop_phone)
             if not shop["is_active"]:
                 return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "Shop account suspended by JB Technologies Admin."})
             shop = resolve_shop_subscription_status(db, shop)
@@ -1112,12 +1142,16 @@ def handle_http_request(
                 shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
                 if not shop:
                     shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (claims["shop_id"],))
+                if not shop and accessible:
+                    shop = accessible[0]
+                if not shop:
+                    return json_resp(403, {"ok": False, "code": "SHOP_DELETED", "message": "This store has been removed by the Administrator."})
             else:
                 shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (req_shop_id,)) if req_shop_id else None
                 if not shop:
                     shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
-            if not shop:
-                shop = ensure_or_create_shop(db, shop_phone, shop_name, "Shop Owner", currency)
+                if not shop:
+                    shop = ensure_or_create_shop(db, shop_phone, shop_name, "Shop Owner", currency)
 
             if not shop["is_active"]:
                 return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "Shop suspended by JB Technologies Admin."})
@@ -1291,11 +1325,13 @@ def handle_http_request(
                     om = clean_display_phone(rs.get("owner_mobile") or rs["phone"])
                     owner_counts[om] = owner_counts.get(om, 0) + 1
 
-                shops = []
+                enriched_by_id: dict[int, dict[str, Any]] = {}
+                first_by_owner: dict[str, int] = {}
                 for s in raw_shops:
                     s = resolve_shop_subscription_status(db, s)
-                    ord_cnt = db.fetchone("SELECT COUNT(*) as c FROM orders WHERE shop_id = ?", (s["id"],))["c"]  # type: ignore[index]
-                    sales_sum = db.fetchone("SELECT COALESCE(SUM(total_amount), 0) as v FROM orders WHERE shop_id = ?", (s["id"],))["v"]  # type: ignore[index]
+                    sid = int(s["id"])
+                    ord_cnt = db.fetchone("SELECT COUNT(*) as c FROM orders WHERE shop_id = ?", (sid,))["c"]  # type: ignore[index]
+                    sales_sum = db.fetchone("SELECT COALESCE(SUM(total_amount), 0) as v FROM orders WHERE shop_id = ?", (sid,))["v"]  # type: ignore[index]
                     d = dict(s)
                     d.pop("wa_access_token", None)
                     d.pop("sms_api_key", None)
@@ -1303,9 +1339,56 @@ def handle_http_request(
                     d["owner_mobile"] = om
                     d["display_phone"] = clean_display_phone(s["phone"])
                     d["owner_store_count"] = owner_counts.get(om, 1)
-                    d["orders_count"] = ord_cnt
-                    d["aggregate_sales"] = round(float(sales_sum), 3)
-                    shops.append(d)
+                    d["orders_count"] = int(ord_cnt)
+                    d["aggregate_sales"] = round(float(sales_sum), 2)
+                    if om not in first_by_owner:
+                        first_by_owner[om] = sid
+                    enriched_by_id[sid] = d
+
+                # Build Main Store -> Branch Store hierarchy so every branch renders directly under its Main Store
+                main_stores: list[dict[str, Any]] = []
+                branches_by_main: dict[int, list[dict[str, Any]]] = {}
+                for sid, d in enriched_by_id.items():
+                    raw_pid = int(d.get("parent_shop_id") or 0)
+                    # Fallback grouping by owner_mobile if parent_shop_id was unset on a secondary store
+                    if not raw_pid:
+                        om_first = first_by_owner.get(d["owner_mobile"], sid)
+                        if om_first != sid:
+                            raw_pid = om_first
+                    # Resolve root main store in case of multi-hop reference
+                    visited: set[int] = {sid}
+                    while raw_pid and raw_pid in enriched_by_id and raw_pid not in visited:
+                        visited.add(raw_pid)
+                        upper = int(enriched_by_id[raw_pid].get("parent_shop_id") or 0)
+                        if upper and upper in enriched_by_id and upper != raw_pid:
+                            raw_pid = upper
+                        else:
+                            break
+                    if raw_pid and raw_pid in enriched_by_id and raw_pid != sid:
+                        d["resolved_parent_id"] = raw_pid
+                        branches_by_main.setdefault(raw_pid, []).append(d)
+                    else:
+                        d["resolved_parent_id"] = None
+                        main_stores.append(d)
+
+                shops = []
+                for main_s in main_stores:
+                    mid = int(main_s["id"])
+                    kids = branches_by_main.get(mid, [])
+                    main_s["is_branch"] = False
+                    main_s["branch_count"] = len(kids)
+                    main_s["parent_shop_name"] = ""
+                    main_s["chain_orders_count"] = main_s["orders_count"] + sum(k["orders_count"] for k in kids)
+                    main_s["chain_sales"] = round(main_s["aggregate_sales"] + sum(k["aggregate_sales"] for k in kids), 2)
+                    shops.append(main_s)
+                    main_label = main_s.get("app_label") or main_s["name"]
+                    for idx, kid in enumerate(kids, 1):
+                        kid["is_branch"] = True
+                        kid["branch_index"] = idx
+                        kid["branch_count"] = 0
+                        kid["parent_shop_id"] = mid
+                        kid["parent_shop_name"] = main_label
+                        shops.append(kid)
 
                 plans = db.fetchall("SELECT * FROM plans ORDER BY monthly_php ASC")
                 revenue = db.fetchall("SELECT 'PHP' as currency, COUNT(*) as payments_count, COALESCE(SUM(amount), 0) as total_revenue FROM subscription_payments")
@@ -1380,44 +1463,148 @@ def handle_http_request(
                 )
             return json_resp(200, {"ok": True})
 
-        if method == "POST" and path == "/api/v1/admin/update-shop-branding":
+        if method == "POST" and path in ("/api/v1/admin/update-shop-branding", "/api/v1/admin/update-shop"):
             shop_id = int(body.get("shop_id", 0))
             app_label = (body.get("app_label") or "").strip()
             owner_name = (body.get("owner_name") or "").strip()
             prefix = (body.get("prefix") or "JB").strip().upper()[:10] or "JB"
             owner_mobile = clean_display_phone(body.get("owner_mobile") or "")
+            new_password = (body.get("new_password") or "").strip()
             if not shop_id or not app_label:
-                return json_resp(422, {"ok": False, "message": "Shop ID and Personalized App Label are required."})
+                return json_resp(422, {"ok": False, "message": "Shop ID and Store / App Label are required."})
+            if new_password and len(new_password) < 4:
+                return json_resp(422, {"ok": False, "message": "New owner password/PIN must be at least 4 characters."})
 
             with db_session() as db:
                 s = db.fetchone("SELECT * FROM shops WHERE id = ?", (shop_id,))
                 if not s:
-                    return json_resp(404, {"ok": False, "message": "Shop not found."})
+                    return json_resp(404, {"ok": False, "message": "Store not found."})
                 final_owner = owner_name or s["owner_name"]
                 final_owner_mob = owner_mobile or clean_display_phone(s.get("owner_mobile") or s["phone"])
+                final_plan = (body.get("plan_code") or s["plan_code"] or "starter").strip().lower()
+                final_status = (body.get("subscription_status") or s["subscription_status"] or "active").strip().lower()
+                final_expires = (body.get("expires_at") or s["expires_at"] or "").strip()
+                final_grace = s["grace_ends_at"]
+                if "expires_at" in body and final_expires and final_expires != s["expires_at"]:
+                    try:
+                        exp_dt = datetime.strptime(final_expires[:10], "%Y-%m-%d")
+                        final_expires = exp_dt.strftime("%Y-%m-%d")
+                        final_grace = (exp_dt + timedelta(days=GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
+                    except Exception:
+                        final_expires = s["expires_at"]
+                final_active = int(body["is_active"]) if "is_active" in body and body["is_active"] is not None else int(s["is_active"])
+
+                # Resolve parent_shop_id hierarchy
+                final_parent_id: int | None = s.get("parent_shop_id")
+                if "parent_shop_id" in body:
+                    req_pid = int(body.get("parent_shop_id") or 0)
+                    if req_pid <= 0 or req_pid == shop_id:
+                        final_parent_id = None
+                    else:
+                        p_check = db.fetchone("SELECT id, parent_shop_id FROM shops WHERE id = ?", (req_pid,))
+                        if p_check:
+                            root_pid = int(p_check["parent_shop_id"] or p_check["id"])
+                            final_parent_id = None if root_pid == shop_id else root_pid
+                elif final_owner_mob != clean_display_phone(s.get("owner_mobile") or s["phone"]):
+                    # If owner_mobile was changed to match another existing Main Store, nest under that Main Store
+                    other_main = db.fetchone(
+                        "SELECT id, parent_shop_id FROM shops WHERE (owner_mobile = ? OR phone = ?) AND id != ? ORDER BY id ASC",
+                        (final_owner_mob, final_owner_mob, shop_id),
+                    )
+                    final_parent_id = int(other_main["parent_shop_id"] or other_main["id"]) if other_main else None
+
+                # If this store is becoming a branch under another Main Store, re-home any children it previously had
+                if final_parent_id is not None:
+                    db.execute("UPDATE shops SET parent_shop_id = ? WHERE parent_shop_id = ?", (final_parent_id, shop_id))
+
                 db.execute(
-                    "UPDATE shops SET app_label = ?, name = ?, owner_name = ?, prefix = ?, owner_mobile = ? WHERE id = ?",
-                    (app_label, app_label, final_owner, prefix, final_owner_mob, shop_id),
+                    """UPDATE shops
+                       SET app_label = ?, name = ?, owner_name = ?, prefix = ?, owner_mobile = ?,
+                           plan_code = ?, subscription_status = ?, expires_at = ?, grace_ends_at = ?,
+                           is_active = ?, parent_shop_id = ?
+                       WHERE id = ?""",
+                    (
+                        app_label, app_label, final_owner, prefix, final_owner_mob,
+                        final_plan, final_status, final_expires, final_grace,
+                        1 if final_active else 0, final_parent_id, shop_id,
+                    ),
                 )
-                # Ensure this owner_mobile has an active owner login row for this shop using their existing password
-                existing_target_owner = db.fetchone(
-                    "SELECT password_hash FROM shop_users WHERE mobile = ? AND role = 'owner' ORDER BY id ASC",
-                    (final_owner_mob,),
-                )
-                fallback_owner = db.fetchone(
-                    "SELECT password_hash FROM shop_users WHERE shop_id = ? AND role = 'owner' ORDER BY id ASC",
-                    (shop_id,),
-                )
-                pw_hash = (existing_target_owner or fallback_owner or {}).get("password_hash") or hash_password("1234")
+
+                # Ensure this owner_mobile has an active owner login row for this shop
+                if new_password:
+                    pw_hash = hash_password(new_password)
+                else:
+                    existing_target_owner = db.fetchone(
+                        "SELECT password_hash FROM shop_users WHERE mobile = ? AND role = 'owner' ORDER BY id ASC",
+                        (final_owner_mob,),
+                    )
+                    fallback_owner = db.fetchone(
+                        "SELECT password_hash FROM shop_users WHERE shop_id = ? AND role = 'owner' ORDER BY id ASC",
+                        (shop_id,),
+                    )
+                    pw_hash = (existing_target_owner or fallback_owner or {}).get("password_hash") or hash_password("1234")
+
                 db.execute(
                     """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
                        VALUES (?, ?, ?, ?, 'owner', 1, ?)
-                       ON CONFLICT (shop_id, mobile) DO UPDATE SET name = EXCLUDED.name, role = 'owner', is_active = 1""",
+                       ON CONFLICT (shop_id, mobile) DO UPDATE SET name = EXCLUDED.name, password_hash = EXCLUDED.password_hash, role = 'owner', is_active = 1""",
                     (shop_id, final_owner, final_owner_mob, pw_hash, utc_now_iso()),
                 )
+                if new_password:
+                    db.execute(
+                        "UPDATE shop_users SET password_hash = ? WHERE mobile = ? AND role = 'owner'",
+                        (pw_hash, final_owner_mob),
+                    )
                 db.execute(
-                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_branding_updated', ?, ?)",
-                    (shop_id, f"App Label='{app_label}', Prefix='{prefix}-', OwnerMobile='{final_owner_mob}'", utc_now_iso()),
+                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_updated', ?, ?)",
+                    (shop_id, f"Store='{app_label}', Prefix='{prefix}-', OwnerMobile='{final_owner_mob}', Plan={final_plan}, Status={final_status}, ParentID={final_parent_id}", utc_now_iso()),
+                )
+            return json_resp(200, {"ok": True})
+
+        if method == "POST" and path == "/api/v1/admin/delete-shop":
+            shop_id = int(body.get("shop_id", 0))
+            admin_pw = (body.get("admin_password") or "").strip()
+            now = utc_now_iso()
+            if not shop_id:
+                return json_resp(422, {"ok": False, "message": "Store ID is required."})
+            if not admin_pw or not hmac.compare_digest(admin_pw, ADMIN_PASSWORD):
+                with db_session() as db:
+                    db.execute(
+                        "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_delete_denied', ?, ?)",
+                        (shop_id, "Invalid administrator password during store delete attempt", now),
+                    )
+                return json_resp(403, {"ok": False, "message": "Incorrect Administrator password. Store deletion was cancelled."})
+
+            with db_session() as db:
+                target = db.fetchone("SELECT * FROM shops WHERE id = ?", (shop_id,))
+                if not target:
+                    return json_resp(404, {"ok": False, "message": "Store not found."})
+
+                # If deleting a Main Store that has child branches, promote its earliest child branch to become the new Main Store
+                child_branches = db.fetchall("SELECT id FROM shops WHERE parent_shop_id = ? ORDER BY id ASC", (shop_id,))
+                if child_branches:
+                    new_main_id = int(child_branches[0]["id"])
+                    db.execute("UPDATE shops SET parent_shop_id = NULL WHERE id = ?", (new_main_id,))
+                    if len(child_branches) > 1:
+                        db.execute("UPDATE shops SET parent_shop_id = ? WHERE parent_shop_id = ? AND id != ?", (new_main_id, shop_id, new_main_id))
+
+                for child_table in (
+                    "orders",
+                    "payments",
+                    "customers",
+                    "notifications",
+                    "sync_ops",
+                    "support_tickets",
+                    "subscription_payments",
+                    "shop_users",
+                ):
+                    db.execute(f"DELETE FROM {child_table} WHERE shop_id = ?", (shop_id,))
+                db.execute("DELETE FROM shops WHERE id = ?", (shop_id,))
+                label = target.get("app_label") or target["name"]
+                om = clean_display_phone(target.get("owner_mobile") or target["phone"])
+                db.execute(
+                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (NULL, 'platform_admin', 'admin.shop_deleted', ?, ?)",
+                    (f"Deleted store '{label}' (ID #{shop_id}, Owner {om})", now),
                 )
             return json_resp(200, {"ok": True})
 
@@ -1432,10 +1619,14 @@ def handle_http_request(
                 parent = db.fetchone("SELECT * FROM shops WHERE id = ?", (parent_shop_id,))
                 if not parent:
                     return json_resp(404, {"ok": False, "message": "Parent shop not found."})
+                root_main_id = int(parent.get("parent_shop_id") or parent["id"])
                 owner_mob = clean_display_phone(parent.get("owner_mobile") or parent["phone"])
                 owner_name = parent["owner_name"]
                 plan_code = parent["plan_code"]
-                new_shop = create_new_branch_shop(db, owner_mob, branch_label, owner_name, prefix=prefix, plan_code=plan_code)
+                new_shop = create_new_branch_shop(
+                    db, owner_mob, branch_label, owner_name,
+                    prefix=prefix, plan_code=plan_code, parent_shop_id=root_main_id,
+                )
 
                 existing_owner = db.fetchone(
                     "SELECT password_hash FROM shop_users WHERE mobile = ? AND is_active = 1 ORDER BY id ASC",
@@ -1582,6 +1773,13 @@ ADMIN_PORTAL_HTML = """<!DOCTYPE html>
   input, select { padding: 9px 12px; border: 1px solid #CBD5E1; border-radius: 8px; font-size: 13px; }
   .login-wrap { min-height: 100vh; background: #0F172A; display: flex; align-items: center; justify-content: center; padding: 16px; }
   .login-box { background: #fff; border-radius: 18px; max-width: 410px; width: 100%; padding: 28px; box-shadow: 0 20px 40px rgba(0,0,0,0.3); }
+  .row-main-store td { background: #FFFFFF; }
+  .row-branch-store td { background: #F8FAFC; }
+  .row-branch-store td:first-child { padding-left: 28px; border-left: 4px solid #0284C7; }
+  .adm-modal-bg { position: fixed; inset: 0; background: rgba(15,23,42,0.58); display: flex; align-items: center; justify-content: center; z-index: 200; padding: 16px; }
+  .adm-modal { background: #fff; border-radius: 16px; max-width: 540px; width: 100%; padding: 22px; box-shadow: 0 20px 50px rgba(0,0,0,0.28); max-height: 92vh; overflow-y: auto; }
+  .adm-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+  .adm-lbl { display: block; font-size: 11px; font-weight: 700; color: #475569; margin-bottom: 4px; text-transform: uppercase; }
 </style>
 </head>
 <body>
@@ -1593,6 +1791,9 @@ let adminToken = localStorage.getItem(TOKEN_KEY) || '';
 let currentTab = 'overview';
 let lastData = null;
 let inspectedOrders = null;
+let editingShopId = null;
+let deletingShopId = null;
+let deleteErrorMsg = '';
 
 function authHeaders() {
   return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + adminToken };
@@ -1636,7 +1837,8 @@ async function fetchOverview(forceRender) {
     if (res.status === 401) { adminLogout(); return; }
     lastData = await res.json();
     const activeTag = document.activeElement ? document.activeElement.tagName : '';
-    if (forceRender || (activeTag !== 'INPUT' && activeTag !== 'SELECT' && activeTag !== 'TEXTAREA')) {
+    const modalOpen = !!(editingShopId || deletingShopId);
+    if (forceRender || (!modalOpen && activeTag !== 'INPUT' && activeTag !== 'SELECT' && activeTag !== 'TEXTAREA')) {
       renderRoot();
     }
   } catch (e) {}
@@ -1710,12 +1912,91 @@ async function addOwnerBranch(parentShopId, ownerName, ownerMob) {
     body: JSON.stringify({ parent_shop_id: parentShopId, app_label: app_label.trim(), prefix: prefix.trim() })
   });
   if (res.ok) {
-    alert('New store branch "' + app_label.trim() + '" created and linked to ' + ownerMob + '! The owner can now switch between stores and view All-Stores Performance from their existing login.');
+    alert('New store branch "' + app_label.trim() + '" created directly under its Main Store and linked to ' + ownerMob + '!');
     fetchOverview(true);
   } else {
     const d = await res.json();
     alert(d.message || 'Could not add branch.');
   }
+}
+
+function openEditShopModal(shopId) {
+  editingShopId = shopId;
+  renderRoot();
+}
+
+function closeEditShopModal() {
+  editingShopId = null;
+  renderRoot();
+}
+
+async function submitEditShopModal(ev) {
+  ev.preventDefault();
+  if (!editingShopId) return;
+  const payload = {
+    shop_id: editingShopId,
+    app_label: document.getElementById('ed-label').value.trim(),
+    prefix: document.getElementById('ed-prefix').value.trim(),
+    owner_name: document.getElementById('ed-owner').value.trim(),
+    owner_mobile: document.getElementById('ed-mobile').value.trim(),
+    new_password: document.getElementById('ed-pass').value.trim(),
+    plan_code: document.getElementById('ed-plan').value,
+    subscription_status: document.getElementById('ed-status').value,
+    expires_at: document.getElementById('ed-expires').value,
+    is_active: document.getElementById('ed-active').value === '1' ? 1 : 0,
+    parent_shop_id: Number(document.getElementById('ed-parent').value) || 0
+  };
+  const res = await fetch('/api/v1/admin/update-shop', {
+    method: 'POST', headers: authHeaders(),
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    alert(data.message || 'Failed to update store.');
+    return;
+  }
+  editingShopId = null;
+  await fetchOverview(true);
+}
+
+function openDeleteShopModal(shopId) {
+  deletingShopId = shopId;
+  deleteErrorMsg = '';
+  renderRoot();
+  setTimeout(() => {
+    const inp = document.getElementById('del-adm-pass');
+    if (inp) inp.focus();
+  }, 40);
+}
+
+function closeDeleteShopModal() {
+  deletingShopId = null;
+  deleteErrorMsg = '';
+  renderRoot();
+}
+
+async function submitDeleteShopModal(ev) {
+  ev.preventDefault();
+  if (!deletingShopId) return;
+  const pw = document.getElementById('del-adm-pass').value;
+  if (!pw) {
+    deleteErrorMsg = 'Please enter your Administrator password to confirm deletion.';
+    renderRoot();
+    return;
+  }
+  const res = await fetch('/api/v1/admin/delete-shop', {
+    method: 'POST', headers: authHeaders(),
+    body: JSON.stringify({ shop_id: deletingShopId, admin_password: pw })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    deleteErrorMsg = data.message || 'Incorrect Administrator password.';
+    renderRoot();
+    return;
+  }
+  deletingShopId = null;
+  deleteErrorMsg = '';
+  await fetchOverview(true);
 }
 
 async function registerShop(ev) {
@@ -1814,25 +2095,37 @@ function renderRoot() {
           </table>
         </div>
         <div class="card">
-          <h3 style="margin-top:0">Subscribed Laundry Businesses (Personalize App Label, Link Multi-Store Owners & Subscriptions)</h3>
-          <p style="margin:0 0 12px;font-size:12px;color:#64748B"><b>Multi-Store Owners:</b> Click <b>＋ Add Branch</b> on any row (or assign the same <b>Owner Login Mobile</b> to multiple stores) so one owner login unlocks all their branches and the All-Stores Performance Switcher.</p>
+          <h3 style="margin-top:0">Subscribed Laundry Businesses (Main Stores & Nested Branches)</h3>
+          <p style="margin:0 0 12px;font-size:12px;color:#64748B"><b>Store Hierarchy & Editing:</b> Branch stores appear nested directly underneath their <b>Main Store</b>. Use <b>✏️ Edit</b> to modify any store details, <b>＋ Add Branch</b> to add a branch under a Main Store, or <b>🗑️ Delete</b> (requires Admin Password) to permanently remove a store.</p>
           <table>
-            <thead><tr><th>Personalized App Label & Owner</th><th>Order Prefix</th><th>Owner Login Mobile</th><th>Plan & Status</th><th>Expires</th><th>Orders & Sales</th><th>Subscription Control</th></tr></thead>
+            <thead><tr><th>Store Hierarchy, App Label & Owner</th><th>Order Prefix</th><th>Owner Login Mobile</th><th>Plan & Status</th><th>Expires</th><th>Orders & Sales</th><th>Store & Subscription Actions</th></tr></thead>
             <tbody>
               ${d.shops.map(s => `
-                <tr>
+                <tr class="${s.is_branch ? 'row-branch-store' : 'row-main-store'}">
                   <td>
-                    <input id="sb-lbl-${s.id}" value="${(s.app_label || s.name || '').replace(/"/g, '&quot;')}" style="width:180px;font-weight:700;margin-bottom:4px" title="Personalized App Label shown on Shop Phone"><br>
-                    <input id="sb-own-${s.id}" value="${(s.owner_name || '').replace(/"/g, '&quot;')}" style="width:180px;font-size:11px;padding:5px 8px" placeholder="Owner Name">
+                    <div style="margin-bottom:5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      ${s.is_branch
+                        ? `<span class="badge bg-blue">↳ BRANCH #${s.branch_index} OF ${(s.parent_shop_name || 'Main Store').replace(/</g, '&lt;')}</span>`
+                        : `<span class="badge" style="background:#0F172A;color:#fff">🏢 MAIN STORE</span>`
+                      }
+                      ${(!s.is_branch && s.branch_count > 0)
+                        ? `<span class="badge bg-blue">▾ ${s.branch_count} ${s.branch_count === 1 ? 'Branch' : 'Branches'} · Chain: ₱${Number(s.chain_sales || 0).toFixed(2)}</span>`
+                        : ''
+                      }
+                    </div>
+                    <input id="sb-lbl-${s.id}" value="${(s.app_label || s.name || '').replace(/"/g, '&quot;')}" style="width:190px;font-weight:700;margin-bottom:4px" title="Personalized App Label shown on Shop Phone"><br>
+                    <input id="sb-own-${s.id}" value="${(s.owner_name || '').replace(/"/g, '&quot;')}" style="width:190px;font-size:11px;padding:5px 8px" placeholder="Owner Name">
                   </td>
                   <td>
-                    <input id="sb-pfx-${s.id}" value="${(s.prefix || 'JB').replace(/"/g, '&quot;')}" style="width:62px;font-weight:700;text-transform:uppercase"><br>
+                    <input id="sb-pfx-${s.id}" value="${(s.prefix || 'JB').replace(/"/g, '&quot;')}" style="width:64px;font-weight:700;text-transform:uppercase"><br>
                     <button class="btn btn-primary" style="margin-top:4px" onclick="saveShopBranding(${s.id})">💾 Save</button>
                   </td>
                   <td>
-                    <input id="sb-mob-${s.id}" value="${(s.owner_mobile || s.display_phone || s.phone || '').replace(/"/g, '&quot;')}" style="width:130px;font-size:12px;padding:5px 8px;margin-bottom:4px" title="Owner Login Mobile (stores sharing this mobile appear under 1 Owner account)"><br>
-                    ${s.owner_store_count > 1 ? `<span class="badge bg-blue">🏢 ${s.owner_store_count} Linked Stores</span> ` : ''}
-                    <button class="btn" style="padding:3px 8px;font-size:11px;margin-top:2px" onclick="addOwnerBranch(${s.id}, '${(s.owner_name || 'Owner').replace(/'/g, '')}', '${(s.owner_mobile || s.display_phone || s.phone || '').replace(/'/g, '')}')">＋ Add Branch</button>
+                    <input id="sb-mob-${s.id}" value="${(s.owner_mobile || s.display_phone || s.phone || '').replace(/"/g, '&quot;')}" style="width:132px;font-size:12px;padding:5px 8px;margin-bottom:4px" title="Owner Login Mobile"><br>
+                    ${!s.is_branch
+                      ? `<button class="btn" style="padding:3px 8px;font-size:11px;margin-top:2px" onclick="addOwnerBranch(${s.id}, '${(s.owner_name || 'Owner').replace(/'/g, '')}', '${(s.owner_mobile || s.display_phone || s.phone || '').replace(/'/g, '')}')">＋ Add Branch</button>`
+                      : `<span style="font-size:11px;color:#64748B">Linked to Main Owner</span>`
+                    }
                   </td>
                   <td>
                     <span class="badge ${s.subscription_status==='active'?'bg-green':(s.subscription_status==='expired_readonly'?'bg-amber':'bg-blue')}">${s.plan_code.toUpperCase()} · ${s.subscription_status.toUpperCase()}</span>
@@ -1841,10 +2134,16 @@ function renderRoot() {
                   <td>${s.expires_at}</td>
                   <td><b>${s.orders_count}</b> (₱${Number(s.aggregate_sales).toFixed(2)})</td>
                   <td>
-                    <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_monthly')">+1 Mo</button>
-                    <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_annual')">+1 Yr</button>
-                    <button class="btn" onclick="shopAction(${s.id}, 'expire_readonly')">Expire (Read-Only)</button>
-                    <button class="btn btn-rose" onclick="shopAction(${s.id}, '${s.is_active ? 'suspend' : 'reactivate'}')">${s.is_active ? 'Suspend' : 'Reactivate'}</button>
+                    <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:5px">
+                      <button class="btn btn-primary" onclick="openEditShopModal(${s.id})">✏️ Edit</button>
+                      <button class="btn btn-rose" onclick="openDeleteShopModal(${s.id})">🗑️ Delete</button>
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:4px">
+                      <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_monthly')">+1 Mo</button>
+                      <button class="btn btn-green" onclick="shopAction(${s.id}, 'renew_annual')">+1 Yr</button>
+                      <button class="btn" onclick="shopAction(${s.id}, 'expire_readonly')">Expire</button>
+                      <button class="btn" onclick="shopAction(${s.id}, '${s.is_active ? 'suspend' : 'reactivate'}')">${s.is_active ? 'Suspend' : 'Reactivate'}</button>
+                    </div>
                   </td>
                 </tr>
               `).join('')}
@@ -1991,6 +2290,127 @@ function renderRoot() {
         </div>
       </aside>
       <main>${content}</main>
+    </div>
+    ${renderEditShopModalHtml(d)}
+    ${renderDeleteShopModalHtml(d)}
+  `;
+}
+
+function renderEditShopModalHtml(d) {
+  if (!d || !editingShopId) return '';
+  const s = d.shops.find(x => x.id === editingShopId);
+  if (!s) return '';
+  const mainCandidates = d.shops.filter(x => !x.is_branch && x.id !== s.id);
+  const curParent = s.is_branch ? (s.parent_shop_id || 0) : 0;
+  return `
+    <div class="adm-modal-bg" onclick="closeEditShopModal()">
+      <form class="adm-modal" onclick="event.stopPropagation()" onsubmit="submitEditShopModal(event)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+          <div>
+            <div style="font-size:11px;font-weight:800;color:#0284C7">STORE CONFIGURATION (#${s.id})</div>
+            <h3 style="margin:2px 0 0">✏️ Edit Store — ${(s.app_label || s.name || '').replace(/</g, '&lt;')}</h3>
+          </div>
+          <button type="button" class="btn" onclick="closeEditShopModal()">✕</button>
+        </div>
+        <div class="adm-grid2">
+          <div>
+            <label class="adm-lbl">Personalized App Label / Store Name</label>
+            <input id="ed-label" value="${(s.app_label || s.name || '').replace(/"/g, '&quot;')}" style="width:100%" required>
+          </div>
+          <div>
+            <label class="adm-lbl">Receipt / Order Prefix</label>
+            <input id="ed-prefix" value="${(s.prefix || 'JB').replace(/"/g, '&quot;')}" maxlength="10" style="width:100%;text-transform:uppercase" required>
+          </div>
+        </div>
+        <div class="adm-grid2">
+          <div>
+            <label class="adm-lbl">Owner Full Name</label>
+            <input id="ed-owner" value="${(s.owner_name || '').replace(/"/g, '&quot;')}" style="width:100%" required>
+          </div>
+          <div>
+            <label class="adm-lbl">Owner Login Mobile</label>
+            <input id="ed-mobile" value="${(s.owner_mobile || s.display_phone || s.phone || '').replace(/"/g, '&quot;')}" style="width:100%" required>
+          </div>
+        </div>
+        <div class="adm-grid2">
+          <div>
+            <label class="adm-lbl">Store Hierarchy Placement</label>
+            <select id="ed-parent" style="width:100%">
+              <option value="0" ${curParent === 0 ? 'selected' : ''}>🏢 Main Store (Top-Level)</option>
+              ${mainCandidates.map(m => `<option value="${m.id}" ${curParent === m.id ? 'selected' : ''}>↳ Branch under ${(m.app_label || m.name || '').replace(/</g, '&lt;')}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="adm-lbl">Reset Owner PIN / Password (Optional)</label>
+            <input id="ed-pass" type="password" placeholder="Leave blank to keep current" style="width:100%">
+          </div>
+        </div>
+        <div class="adm-grid2">
+          <div>
+            <label class="adm-lbl">Subscription Plan</label>
+            <select id="ed-plan" style="width:100%">
+              ${d.plans.map(p => `<option value="${p.code}" ${s.plan_code === p.code ? 'selected' : ''}>${p.name} (₱${Number(p.monthly_php).toFixed(2)}/mo)</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="adm-lbl">Subscription Status</label>
+            <select id="ed-status" style="width:100%">
+              <option value="active" ${s.subscription_status === 'active' ? 'selected' : ''}>ACTIVE</option>
+              <option value="trialing" ${s.subscription_status === 'trialing' ? 'selected' : ''}>TRIALING</option>
+              <option value="grace_period" ${s.subscription_status === 'grace_period' ? 'selected' : ''}>GRACE PERIOD</option>
+              <option value="expired_readonly" ${s.subscription_status === 'expired_readonly' ? 'selected' : ''}>EXPIRED (READ-ONLY)</option>
+            </select>
+          </div>
+        </div>
+        <div class="adm-grid2">
+          <div>
+            <label class="adm-lbl">Subscription Expiry Date</label>
+            <input id="ed-expires" type="date" value="${(s.expires_at || '').slice(0, 10)}" style="width:100%" required>
+          </div>
+          <div>
+            <label class="adm-lbl">Account Access</label>
+            <select id="ed-active" style="width:100%">
+              <option value="1" ${s.is_active ? 'selected' : ''}>Active (Allowed to Sign In)</option>
+              <option value="0" ${!s.is_active ? 'selected' : ''}>Suspended (Blocked)</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;padding-top:14px;border-top:1px solid #E2E8F0">
+          <button type="button" class="btn btn-rose" onclick="editingShopId=null;openDeleteShopModal(${s.id})">🗑️ Delete This Store...</button>
+          <div>
+            <button type="button" class="btn" onclick="closeEditShopModal()">Cancel</button>
+            <button type="submit" class="btn btn-primary">💾 Save Store Changes</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+function renderDeleteShopModalHtml(d) {
+  if (!d || !deletingShopId) return '';
+  const s = d.shops.find(x => x.id === deletingShopId);
+  if (!s) return '';
+  const label = (s.app_label || s.name || '').replace(/</g, '&lt;');
+  return `
+    <div class="adm-modal-bg" onclick="closeDeleteShopModal()">
+      <form class="adm-modal" style="max-width:440px;border:2px solid #FECDD3" onclick="event.stopPropagation()" onsubmit="submitDeleteShopModal(event)">
+        <div style="font-size:11px;font-weight:800;color:#BE123C;letter-spacing:0.8px">SECURITY CONFIRMATION REQUIRED</div>
+        <h3 style="margin:4px 0 8px;color:#9F1239">🗑️ Delete "${label}"?</h3>
+        <p style="font-size:13px;color:#334155;margin:0 0 10px;line-height:1.45">
+          This will permanently delete <b>${label}</b> (${s.is_branch ? 'Branch Store' : 'Main Store'}) and its <b>${s.orders_count}</b> synced order(s).
+          ${(!s.is_branch && s.branch_count > 0) ? `<br><span style="color:#0369A1;font-weight:700">Note: Its ${s.branch_count} linked branch(es) will remain safe and automatically promote a new Main Store.</span>` : ''}
+        </p>
+        ${deleteErrorMsg ? `<div style="background:#FFF1F2;border:1px solid #FECDD3;color:#BE123C;padding:9px 12px;border-radius:8px;font-size:12px;font-weight:700;margin-bottom:12px">${deleteErrorMsg.replace(/</g, '&lt;')}</div>` : ''}
+        <div style="margin-bottom:16px">
+          <label class="adm-lbl" style="color:#9F1239">Enter Administrator Password to Confirm Delete *</label>
+          <input id="del-adm-pass" type="password" placeholder="Enter Admin Password" style="width:100%;border-color:#FDA4AF" required>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="button" class="btn" onclick="closeDeleteShopModal()">Cancel</button>
+          <button type="submit" class="btn btn-rose" style="background:#BE123C;color:#fff;border-color:#BE123C">🗑️ Confirm Permanent Delete</button>
+        </div>
+      </form>
     </div>
   `;
 }
