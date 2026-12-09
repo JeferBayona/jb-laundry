@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 10 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.10" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 11 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.11" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -215,9 +215,47 @@
     { id: 8, en: "Suit (2-Pc)",       svcEn: "Dry Cleaning",      unit: "per_piece", rate: 350.00 }
   ];
 
+  const DEFAULT_STAFF_PERMS = {
+    dashboard: true,
+    billing: true,
+    orders: true,
+    payments: true,
+    customers: true,
+    reports: false,
+    settings: false,
+    store_switch: false
+  };
+
+  const OWNER_PERMS = {
+    dashboard: true,
+    billing: true,
+    orders: true,
+    payments: true,
+    customers: true,
+    reports: true,
+    settings: true,
+    store_switch: true
+  };
+
+  const STAFF_PERM_ITEMS = [
+    { key: "store_switch", icon: "🏢", label: "Multi-Store Switching" },
+    { key: "reports",      icon: "📊", label: "Reports & Excel" },
+    { key: "dashboard",    icon: "🏠", label: "Dashboard View" },
+    { key: "billing",      icon: "🧾", label: "New Billing / POS" },
+    { key: "orders",       icon: "📦", label: "Orders & Tracking" },
+    { key: "payments",     icon: "💳", label: "Collect Payments" },
+    { key: "customers",    icon: "👥", label: "Customers View" },
+    { key: "settings",     icon: "⚙️", label: "Settings View" }
+  ];
+
+  function generateDeviceId() {
+    return "dev-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  }
+
   function createInitialState() {
     return {
       locale: "en",
+      deviceId: generateDeviceId(),
       currentUser: null,
       shop: {
         id: 0,
@@ -239,17 +277,26 @@
         authToken: "",
         expiresAt: "",
         graceEndsAt: "",
-        subscriptionPlan: "Standard",
+        subscriptionPlan: "Starter",
         subscriptionCycle: "Monthly",
         subscriptionStatus: "active", // 'active' | 'trialing' | 'expired_readonly'
+        maxStaff: 2,
         whatsappEnabled: true,
         smsFallbackEnabled: true
       },
+      planLimits: {
+        plan_code: "starter",
+        plan_name: "Starter Plan",
+        max_staff: 2,
+        max_total_logins: 3
+      },
+      staffMembers: [],
+      activeSessions: [],
       employees: [
-        { id: 1, name: "Shop Owner", mobile: "09170000001", pin: "1234", role: "owner", active: true },
-        { id: 2, name: "Store Manager", mobile: "09170000002", pin: "1234", role: "manager", active: true },
-        { id: 3, name: "Front Cashier", mobile: "09170000003", pin: "1234", role: "cashier", active: true },
-        { id: 4, name: "Laundry Staff", mobile: "09170000004", pin: "1234", role: "staff", active: true }
+        { id: 1, name: "Shop Owner", mobile: "09170000001", pin: "1234", role: "owner", active: true, permissions: Object.assign({}, OWNER_PERMS) },
+        { id: 2, name: "Store Manager", mobile: "09170000002", pin: "1234", role: "manager", active: true, permissions: Object.assign({}, DEFAULT_STAFF_PERMS, { reports: true }) },
+        { id: 3, name: "Front Cashier", mobile: "09170000003", pin: "1234", role: "cashier", active: true, permissions: Object.assign({}, DEFAULT_STAFF_PERMS) },
+        { id: 4, name: "Laundry Staff", mobile: "09170000004", pin: "1234", role: "staff", active: true, permissions: Object.assign({}, DEFAULT_STAFF_PERMS, { billing: false, payments: false, customers: false }) }
       ],
       stages: DEFAULT_STAGES,
       catalog: DEFAULT_CATALOG,
@@ -257,8 +304,8 @@
         { id: "cust-1", name: "Maria Clara", mobile: "+639181234567", altMobile: "", address: "Unit 4B Maple Residences", waOptIn: true, registeredAt: new Date().toISOString() }
       ],
       plans: [
-        { code: "starter", name: "Starter Plan", monthly_php: 699.00, annual_php: 6990.00 },
-        { code: "standard", name: "Standard Plan", monthly_php: 1199.00, annual_php: 11990.00 }
+        { code: "starter", name: "Starter Plan", monthly_php: 699.00, annual_php: 6990.00, max_employees: 2 },
+        { code: "standard", name: "Standard Plan", monthly_php: 1199.00, annual_php: 11990.00, max_employees: 5 }
       ],
       orders: [],
       payments: [],
@@ -284,6 +331,9 @@
         const parsed = JSON.parse(raw);
         const merged = Object.assign({}, defaults, parsed);
         merged.shop = Object.assign({}, defaults.shop, parsed.shop || {});
+        if (!merged.deviceId || typeof merged.deviceId !== "string") {
+          merged.deviceId = generateDeviceId();
+        }
         merged.locale = "en";
         merged.stages = DEFAULT_STAGES;
         merged.shop.currency = "PHP";
@@ -299,7 +349,13 @@
           merged.catalog = DEFAULT_CATALOG;
         }
         if (!Array.isArray(merged.linkedStores)) merged.linkedStores = [];
+        if (!Array.isArray(merged.staffMembers)) merged.staffMembers = [];
+        if (!Array.isArray(merged.activeSessions)) merged.activeSessions = [];
+        if (!merged.planLimits || typeof merged.planLimits !== "object") merged.planLimits = defaults.planLimits;
         if (!merged.storeVaults || typeof merged.storeVaults !== "object") merged.storeVaults = {};
+        if (merged.currentUser && merged.currentUser.role !== "owner" && !merged.currentUser.permissions) {
+          merged.currentUser.permissions = Object.assign({}, DEFAULT_STAFF_PERMS);
+        }
         return merged;
       }
     } catch (e) {}
@@ -312,6 +368,16 @@
   let ui = {
     tab: "dashboard",
     authMode: "login",
+    loginPortal: "owner", // 'owner' | 'staff'
+    authError: "",
+    editingStaffId: 0,
+    staffFormName: "",
+    staffFormMobile: "",
+    staffFormPin: "",
+    staffFormRole: "staff",
+    staffFormActive: true,
+    staffFormPerms: Object.assign({}, DEFAULT_STAFF_PERMS),
+    savingStaff: false,
     cart: [],
     selectedCustomerId: "",
     walkInName: "",
@@ -346,8 +412,9 @@
       render();
       return true;
     }
-    if (state.currentUser && ui.tab !== "dashboard") {
-      ui.tab = "dashboard";
+    const homeTab = getFirstAllowedTab();
+    if (state.currentUser && ui.tab !== homeTab) {
+      ui.tab = homeTab;
       render();
       return true;
     }
@@ -383,14 +450,68 @@
   }
 
   function canRole(action) {
-    const role = state.currentUser ? state.currentUser.role : "";
+    if (!state.currentUser) return false;
+    const role = String(state.currentUser.role || "").toLowerCase();
     if (role === "owner") return true;
-    if (action === "billing") return role === "manager" || role === "cashier";
-    if (action === "customers") return role === "manager" || role === "cashier";
-    if (action === "payments") return role === "manager" || role === "cashier";
-    if (action === "reports") return role === "manager";
     if (action === "settings_admin") return false;
-    return true;
+    const perms = (state.currentUser.permissions && typeof state.currentUser.permissions === "object")
+      ? state.currentUser.permissions
+      : DEFAULT_STAFF_PERMS;
+    if (action === "multistore") {
+      return !!(perms.store_switch && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
+    }
+    if (Object.prototype.hasOwnProperty.call(DEFAULT_STAFF_PERMS, action)) {
+      return !!perms[action];
+    }
+    return false;
+  }
+
+  function getFirstAllowedTab() {
+    const order = ["dashboard", "billing", "orders", "customers", "reports", "settings"];
+    for (let i = 0; i < order.length; i++) {
+      if (canRole(order[i])) return order[i];
+    }
+    return "orders";
+  }
+
+  function resetStaffForm() {
+    ui.editingStaffId = 0;
+    ui.staffFormName = "";
+    ui.staffFormMobile = "";
+    ui.staffFormPin = "";
+    ui.staffFormRole = "staff";
+    ui.staffFormActive = true;
+    ui.staffFormPerms = Object.assign({}, DEFAULT_STAFF_PERMS);
+  }
+
+  async function performLogout(silentReason) {
+    const prevToken = state.shop ? state.shop.authToken : "";
+    const devId = state.deviceId || "";
+    const base = getActiveApiBase();
+    saveCurrentStoreVault();
+    const wasStaff = state.currentUser && String(state.currentUser.role || "").toLowerCase() !== "owner";
+    state.currentUser = null;
+    state.shop.authToken = "";
+    state.staffMembers = [];
+    state.activeSessions = [];
+    ui.showStoreSwitcherModal = false;
+    ui.loginPortal = wasStaff ? "staff" : "owner";
+    ui.authError = silentReason || "";
+    resetStaffForm();
+    persist();
+    render();
+    if (silentReason) toast(silentReason);
+    if (base && (prevToken || devId) && isOnlineNow()) {
+      try {
+        const hdrs = { "Content-Type": "application/json", "Accept": "application/json" };
+        if (prevToken) hdrs["Authorization"] = "Bearer " + prevToken;
+        await apiFetch(base + "/auth/logout", {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify({ device_id: devId })
+        });
+      } catch (e) {}
+    }
   }
 
   function isReadOnly() {
@@ -643,11 +764,16 @@
   let syncFollowUpNeeded = false;
 
   function isOwnerRole() {
-    return !!(state.currentUser && state.currentUser.role === "owner");
+    return !!(state.currentUser && String(state.currentUser.role || "").toLowerCase() === "owner");
+  }
+
+  function canUseStoreSwitcher() {
+    if (isOwnerRole()) return true;
+    return !!(canRole("store_switch") && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
   }
 
   function isMultiStoreOwner() {
-    return !!(isOwnerRole() && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
+    return !!((isOwnerRole() || canRole("store_switch")) && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
   }
 
   function saveCurrentStoreVault() {
@@ -667,6 +793,12 @@
   async function switchActiveStore(targetShopId, targetTabAfter) {
     const nextId = Number(targetShopId) || 0;
     if (!nextId || ui.switchingStore) return;
+    if (!isOwnerRole() && !canRole("store_switch")) {
+      ui.showStoreSwitcherModal = false;
+      toast("Store switching is locked for your staff account by the Store Owner.");
+      render();
+      return;
+    }
     if (nextId === Number(state.shop.id)) {
       ui.showStoreSwitcherModal = false;
       if (targetTabAfter) ui.tab = targetTabAfter;
@@ -681,6 +813,16 @@
       try { await tryCloudSync(false); } catch (e) {}
     }
     saveCurrentStoreVault();
+
+    const prevSnapshot = {
+      shop: JSON.parse(JSON.stringify(state.shop)),
+      orders: JSON.parse(JSON.stringify(state.orders || [])),
+      customers: JSON.parse(JSON.stringify(state.customers || [])),
+      payments: JSON.parse(JSON.stringify(state.payments || [])),
+      notifications: JSON.parse(JSON.stringify(state.notifications || [])),
+      syncQueue: JSON.parse(JSON.stringify(state.syncQueue || [])),
+      tab: ui.tab
+    };
 
     // Immediately restore local cached vault if available for instant switch
     const cached = state.storeVaults && state.storeVaults[String(nextId)];
@@ -727,7 +869,28 @@
         },
         body: JSON.stringify({ shop_id: nextId })
       });
-      if (!res.ok) {
+      if (res.status === 401) {
+        let errMsg = "Session ended or revoked by Store Owner.";
+        try { const ed = await res.json(); if (ed && ed.message) errMsg = ed.message; } catch (e) {}
+        ui.switchingStore = false;
+        await performLogout(errMsg);
+        return;
+      }
+      if (res.status === 403) {
+        let errMsg = "Store switching is locked or target store reached max logged-in staff.";
+        try { const ed = await res.json(); if (ed && ed.message) errMsg = ed.message; } catch (e) {}
+        state.shop = prevSnapshot.shop;
+        state.orders = prevSnapshot.orders;
+        state.customers = prevSnapshot.customers;
+        state.payments = prevSnapshot.payments;
+        state.notifications = prevSnapshot.notifications;
+        state.syncQueue = prevSnapshot.syncQueue;
+        ui.tab = prevSnapshot.tab;
+        document.title = state.shop.name;
+        toast(errMsg);
+        return;
+      }
+      if (!res.ok && !prevToken) {
         const mobHint = state.currentUser && state.currentUser.mobile ? state.currentUser.mobile : "";
         res = await apiFetch(base + "/sync/pull?shop_id=" + nextId + "&shop_phone=" + encodeURIComponent(state.shop.phone || "") + "&user_mobile=" + encodeURIComponent(mobHint) + "&t=" + Date.now(), {
           headers: { "Accept": "application/json" }
@@ -744,6 +907,12 @@
             apiBaseUrl: base
           });
           document.title = state.shop.name;
+          if (data.plan_limits) state.planLimits = data.plan_limits;
+          if (Array.isArray(data.staff_members)) state.staffMembers = data.staff_members;
+          if (Array.isArray(data.active_sessions)) state.activeSessions = data.active_sessions;
+          if (data.current_user_permissions && state.currentUser && !isOwnerRole()) {
+            state.currentUser.permissions = data.current_user_permissions;
+          }
           if (state.syncQueue.length === 0 && Array.isArray(data.orders)) state.orders = data.orders;
           if (state.syncQueue.length === 0 && Array.isArray(data.customers)) {
             state.customers = data.customers.map(rc => ({
@@ -770,6 +939,7 @@
           }
           if (Array.isArray(data.linked_stores)) state.linkedStores = data.linked_stores;
           if (data.all_stores_summary) state.allStoresSummary = data.all_stores_summary;
+          resetStaffForm();
           saveCurrentStoreVault();
           persist();
           toast("Switched to " + state.shop.name);
@@ -852,7 +1022,7 @@
           method: "POST",
           headers: pushHeaders,
           body: JSON.stringify({
-            device_id: "android-apk-pos",
+            device_id: state.deviceId || "android-apk-pos",
             shop_id: Number(state.shop.id) || 0,
             shop_phone: state.shop.phone || "+639171234567",
             shop_name: state.shop.name,
@@ -861,7 +1031,13 @@
           })
         });
 
-        if (pushRes.status === 402) {
+        if (pushRes.status === 401 && state.currentUser) {
+          let revMsg = "Signed out: session ended or revoked by Store Owner.";
+          try { const rd = await pushRes.json(); if (rd && rd.message) revMsg = rd.message; } catch (e) {}
+          syncInFlight = false;
+          await performLogout(revMsg);
+          return;
+        } else if (pushRes.status === 402) {
           if (state.shop.subscriptionStatus !== "expired_readonly") {
             state.shop.subscriptionStatus = "expired_readonly";
             changed = true;
@@ -891,9 +1067,53 @@
         headers: pullHeaders
       });
 
+      if (pullRes.status === 401 && state.currentUser) {
+        let revMsg = "Signed out: session ended or revoked by Store Owner.";
+        try { const rd = await pullRes.json(); if (rd && rd.message) revMsg = rd.message; } catch (e) {}
+        syncInFlight = false;
+        await performLogout(revMsg);
+        return;
+      }
+
       if (pullRes.ok) {
         const pull = await pullRes.json();
         if (!cloudConnected) { cloudConnected = true; changed = true; }
+
+        if (pull.plan_limits) {
+          const prevLim = JSON.stringify(state.planLimits || {});
+          const nextLim = JSON.stringify(pull.plan_limits);
+          if (prevLim !== nextLim) {
+            state.planLimits = pull.plan_limits;
+            changed = true;
+          }
+        }
+        if (pull.current_user_permissions && state.currentUser && !isOwnerRole()) {
+          const prevPerm = JSON.stringify(state.currentUser.permissions || {});
+          const nextPerm = JSON.stringify(pull.current_user_permissions);
+          if (prevPerm !== nextPerm) {
+            state.currentUser.permissions = pull.current_user_permissions;
+            if (!pull.current_user_permissions.store_switch) {
+              ui.showStoreSwitcherModal = false;
+            }
+            changed = true;
+          }
+        }
+        if (isOwnerRole() && Array.isArray(pull.staff_members)) {
+          const prevSt = JSON.stringify(state.staffMembers || []);
+          const nextSt = JSON.stringify(pull.staff_members);
+          if (prevSt !== nextSt) {
+            state.staffMembers = pull.staff_members;
+            changed = true;
+          }
+        }
+        if (isOwnerRole() && Array.isArray(pull.active_sessions)) {
+          const prevSe = JSON.stringify((state.activeSessions || []).map(x => [x.session_id, x.user_id, x.shop_id]));
+          const nextSe = JSON.stringify(pull.active_sessions.map(x => [x.session_id, x.user_id, x.shop_id]));
+          if (prevSe !== nextSe) {
+            state.activeSessions = pull.active_sessions;
+            changed = true;
+          }
+        }
 
         if (pull.app_release && !(window.JBAndroid && window.JBAndroid.checkForUpdateNow) && evaluateRemoteRelease(pull.app_release, false)) {
           changed = true;
@@ -1320,6 +1540,13 @@
       return;
     }
 
+    // Enforce live Owner-controlled view & store-switching locks
+    if (ui.tab === "multistore") {
+      if (!canUseStoreSwitcher()) ui.tab = getFirstAllowedTab();
+    } else if (!canRole(ui.tab)) {
+      ui.tab = getFirstAllowedTab();
+    }
+
     let bodyHtml = "";
     if (ui.tab === "dashboard") bodyHtml = renderDashboard();
     else if (ui.tab === "multistore") bodyHtml = renderMultiStorePerformance();
@@ -1330,7 +1557,7 @@
     else if (ui.tab === "settings") bodyHtml = renderSettings();
 
     const pendingQ = state.syncQueue.length;
-    const ownerRole = isOwnerRole();
+    const allowSwitcher = canUseStoreSwitcher();
     const storeCount = Array.isArray(state.linkedStores) && state.linkedStores.length > 0 ? state.linkedStores.length : 1;
 
     root.innerHTML =
@@ -1338,11 +1565,11 @@
         '<div style="min-width:0;flex:1">' +
           '<div class="topbar-title" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
             '<span>' + escapeHtml(state.shop.name) + '</span>' +
-            (ownerRole ? '<button class="pill pill-lang" id="btn-open-store-switcher" style="font-size:11px;padding:4px 10px;background:rgba(255,255,255,0.24)">🏢 ' + (storeCount > 1 ? ('Switch Store (' + storeCount + ') ▾') : 'Stores ▾') + '</button>' : '') +
+            (allowSwitcher ? '<button class="pill pill-lang" id="btn-open-store-switcher" style="font-size:11px;padding:4px 10px;background:rgba(255,255,255,0.24)">🏢 ' + (storeCount > 1 ? ('Switch Store (' + storeCount + ') ▾') : 'Stores ▾') + '</button>' : '') +
           '</div>' +
-          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · ' + escapeHtml(state.shop.prefix || 'JB') + '- · PhP (₱) · v' + escapeHtml(getInstalledVersionName()) + '</div>' +
+          '<div class="topbar-sub">' + (isOwnerRole() ? '👑 ' : '👤 ') + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · ' + escapeHtml(state.shop.prefix || 'JB') + '- · PhP (₱) · v' + escapeHtml(getInstalledVersionName()) + '</div>' +
         '</div>' +
-        '<div class="row">' +
+        '<div class="row" style="flex-shrink:0">' +
           '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now" title="Automatic Cloud Sync Status">' +
             (pendingQ === 0 && cloudConnected
               ? '🟢 ' + t("synced")
@@ -1350,12 +1577,13 @@
                   ? ('🔄 Auto-Syncing' + (pendingQ > 0 ? ' (' + pendingQ + ')' : '') + '...')
                   : ('🟠 Offline' + (pendingQ > 0 ? ' (' + pendingQ + ' queued)' : '')))) +
           '</button>' +
+          '<button class="pill pill-lang" id="btn-topbar-logout" title="Sign Out & Free Login Seat">🚪 Sign Out</button>' +
         '</div>' +
       '</div>' +
       (isReadOnly() ? '<div class="readonly-banner">🔒 ' + escapeHtml(t("readOnlyMsg")) + '</div>' : '') +
       '<div class="container">' + bodyHtml + '</div>' +
       renderBottomNav() +
-      (ui.showStoreSwitcherModal ? renderStoreSwitcherModal() : '') +
+      (ui.showStoreSwitcherModal && allowSwitcher ? renderStoreSwitcherModal() : '') +
       (ui.activeReceiptOrder ? renderReceiptModal(ui.activeReceiptOrder) : '') +
       (ui.activePaymentOrder ? renderPaymentModal(ui.activePaymentOrder) : '') +
       (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '') +
@@ -1367,19 +1595,34 @@
 
   function renderAuthScreen() {
     const brandHeading = (state.shop.appLabel && state.shop.appLabel.trim()) ? state.shop.appLabel : t("brand");
+    const isStaffTab = ui.loginPortal === "staff";
     return (
-      '<div class="container" style="max-width:460px;padding-top:26px">' +
+      '<div class="container" style="max-width:460px;padding-top:24px">' +
         '<div class="card" style="padding:22px">' +
           '<div class="row-between" style="margin-bottom:10px">' +
             '<span style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:1px">JB TECHNOLOGIES LLC</span>' +
             '<span style="font-size:11px;font-weight:700;color:var(--slate-500)">v' + escapeHtml(getInstalledVersionName()) + ' (#' + getInstalledVersionCode() + ')</span>' +
           '</div>' +
           '<h1 style="margin:0 0 4px;font-size:24px">' + escapeHtml(brandHeading) + '</h1>' +
-          '<p style="margin:0 0 18px;color:var(--slate-500);font-size:13px">' + escapeHtml(t("tagline")) + '</p>' +
+          '<p style="margin:0 0 14px;color:var(--slate-500);font-size:13px">' + escapeHtml(t("tagline")) + '</p>' +
           (ui.authMode === "login" ? (
-            '<div class="field"><label>Mobile Number</label><input class="input" id="login-mobile" type="tel" value="' + (JB_BUILD_CONFIG.productionSaasMode ? '' : '09170000001') + '" placeholder="Enter registered mobile number"></div>' +
-            '<div class="field"><label>Password / PIN</label><input class="input" id="login-pin" type="password" value="' + (JB_BUILD_CONFIG.productionSaasMode ? '' : '1234') + '" placeholder="Enter password or PIN"></div>' +
-            '<button class="btn btn-primary" id="btn-do-login" style="margin-top:8px">' + escapeHtml(t("signIn")) + '</button>' +
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;background:var(--slate-100);padding:5px;border-radius:13px;margin-bottom:14px">' +
+              '<button type="button" id="btn-portal-owner" style="min-height:44px;border:none;border-radius:10px;font-weight:800;font-size:13px;cursor:pointer;' +
+                (!isStaffTab ? 'background:var(--primary);color:#fff;box-shadow:0 2px 6px rgba(2,132,199,0.28)' : 'background:transparent;color:var(--slate-700)') + '">👑 Owner Sign In</button>' +
+              '<button type="button" id="btn-portal-staff" style="min-height:44px;border:none;border-radius:10px;font-weight:800;font-size:13px;cursor:pointer;' +
+                (isStaffTab ? 'background:var(--purple);color:#fff;box-shadow:0 2px 6px rgba(124,58,237,0.28)' : 'background:transparent;color:var(--slate-700)') + '">👤 Staff Sign In</button>' +
+            '</div>' +
+            '<div style="background:' + (isStaffTab ? '#F5F3FF' : '#F0F9FF') + ';border:1px solid ' + (isStaffTab ? '#DDD6FE' : '#BAE6FD') + ';color:' + (isStaffTab ? '#5B21B6' : '#0369A1') + ';border-radius:12px;padding:10px 12px;font-size:12px;font-weight:600;margin-bottom:12px">' +
+              (isStaffTab
+                ? '<b>Dedicated Staff Portal:</b> Sign in with the Staff Mobile & PIN created by your Store Owner. Accessible views & max simultaneous logins follow your store\'s subscribed plan.'
+                : '<b>Store Owner Portal:</b> Full access to multi-store performance, reports, staff accounts, view locks, and subscription settings.') +
+            '</div>' +
+            (ui.authError ? (
+              '<div id="auth-error-banner" style="background:#FFF1F2;border:1px solid #FECDD3;color:#9F1239;border-radius:12px;padding:10px 12px;font-size:12px;font-weight:700;margin-bottom:12px">⚠️ ' + escapeHtml(ui.authError) + '</div>'
+            ) : '') +
+            '<div class="field"><label>' + (isStaffTab ? 'Staff Mobile Number' : 'Owner Mobile Number') + '</label><input class="input" id="login-mobile" type="tel" value="' + (JB_BUILD_CONFIG.productionSaasMode ? '' : (isStaffTab ? '09170000003' : '09170000001')) + '" placeholder="' + (isStaffTab ? 'Enter staff mobile number' : 'Enter registered owner mobile number') + '"></div>' +
+            '<div class="field"><label>' + (isStaffTab ? 'Staff PIN / Password' : 'Owner Password / PIN') + '</label><input class="input" id="login-pin" type="password" value="' + (JB_BUILD_CONFIG.productionSaasMode ? '' : '1234') + '" placeholder="Enter password or PIN"></div>' +
+            '<button class="btn ' + (isStaffTab ? '' : 'btn-primary') + '" id="btn-do-login" style="margin-top:8px;' + (isStaffTab ? 'background:var(--purple);color:#fff' : '') + '">' + (isStaffTab ? '👤 Sign In as Staff' : '👑 Sign In as Store Owner') + '</button>' +
             (!JB_BUILD_CONFIG.productionSaasMode ? (
               '<div style="margin-top:14px;font-size:12px;color:var(--slate-500);font-weight:700">Quick Role Login (Dev Testing Mode):</div>' +
               '<div class="chips">' +
@@ -1388,8 +1631,13 @@
                 ).join("") +
               '</div>'
             ) : '') +
-            '<button class="btn btn-outline" id="btn-switch-reg" style="margin-top:10px">' + escapeHtml(t("registerShop")) + '</button>'
+            (!isStaffTab
+              ? '<button class="btn btn-outline" id="btn-switch-reg" style="margin-top:10px">' + escapeHtml(t("registerShop")) + '</button>'
+              : '<div style="font-size:11px;color:var(--slate-500);text-align:center;margin-top:12px">Need an account or reached your store\'s plan login limit? Ask your Store Owner in Settings → Staff Accounts & View Locks.</div>')
           ) : (
+            (ui.authError ? (
+              '<div id="auth-error-banner" style="background:#FFF1F2;border:1px solid #FECDD3;color:#9F1239;border-radius:12px;padding:10px 12px;font-size:12px;font-weight:700;margin-bottom:12px">⚠️ ' + escapeHtml(ui.authError) + '</div>'
+            ) : '') +
             '<div class="field"><label>Laundry Shop / Branch Name</label><input class="input" id="reg-shop" placeholder="e.g. FreshSpin Laundry - Branch 2"></div>' +
             '<div class="field"><label>Owner Full Name</label><input class="input" id="reg-owner" placeholder="Owner Name"></div>' +
             '<div class="field"><label>Owner Mobile Number</label><input class="input" id="reg-mobile" type="tel" placeholder="e.g. 09171234567"></div>' +
@@ -1411,7 +1659,7 @@
       '<div class="card" style="background:linear-gradient(135deg,#F0F9FF,#E0F2FE);border-color:#BAE6FD;padding:13px 14px;margin-bottom:12px">' +
         '<div class="row-between" style="flex-wrap:wrap;gap:6px">' +
           '<div>' +
-            '<div style="font-size:11px;font-weight:800;color:#0369A1;letter-spacing:0.5px">🏢 MULTI-STORE OWNER ACCOUNT (' + state.linkedStores.length + ' STORES)</div>' +
+            '<div style="font-size:11px;font-weight:800;color:#0369A1;letter-spacing:0.5px">🏢 ' + (isOwnerRole() ? 'MULTI-STORE OWNER ACCOUNT' : 'MULTI-STORE ACCESS UNLOCKED') + ' (' + state.linkedStores.length + ' STORES)</div>' +
             '<div style="font-size:13px;font-weight:700;margin-top:2px">All Stores Today: <span style="color:var(--green)">' + fmtMoney(sum.today_sales || 0) + '</span> (' + (sum.today_orders || 0) + ' orders)</div>' +
           '</div>' +
           '<button class="btn btn-primary btn-sm" data-goto-tab="multistore">📊 All Stores Performance</button>' +
@@ -1601,12 +1849,12 @@
       '</div>' +
       '<div class="grid-actions">' +
         (canRole("billing") ? actionTileHtml("🧾", t("newBilling"), "billing") : "") +
-        actionTileHtml("📦", t("orders"), "orders") +
+        (canRole("orders") ? actionTileHtml("📦", t("orders"), "orders") : "") +
         (canRole("customers") ? actionTileHtml("👥", t("customers"), "customers") : "") +
-        actionTileHtml("🔍", "Order Tracking", "orders") +
-        (isOwnerRole() ? actionTileHtml("🏢", (state.linkedStores && state.linkedStores.length > 1 ? ("Stores (" + state.linkedStores.length + ")") : "Stores & Branches"), "multistore") : "") +
+        (canRole("orders") ? actionTileHtml("🔍", "Order Tracking", "orders") : "") +
+        (canUseStoreSwitcher() ? actionTileHtml("🏢", (state.linkedStores && state.linkedStores.length > 1 ? ("Stores (" + state.linkedStores.length + ")") : "Stores & Branches"), "multistore") : "") +
         (canRole("reports") ? actionTileHtml("📊", t("reports"), "reports") : "") +
-        actionTileHtml("⚙️", t("settings"), "settings") +
+        (canRole("settings") ? actionTileHtml("⚙️", t("settings"), "settings") : "") +
       '</div>'
     );
   }
@@ -1905,12 +2153,149 @@
     );
   }
 
+  function renderOwnerStaffManagementCard() {
+    const lim = state.planLimits || {};
+    const maxStaff = Number(lim.max_staff || state.shop.maxStaff || 2);
+    const maxTotal = Number(lim.max_total_logins || (1 + maxStaff));
+    const planLabel = lim.plan_name || ((state.shop.subscriptionPlan || "Starter") + " Plan");
+    const staffList = Array.isArray(state.staffMembers) ? state.staffMembers : [];
+    const activeStaffCount = staffList.filter(s => s.is_active).length;
+    const sessions = Array.isArray(state.activeSessions) ? state.activeSessions : [];
+    const seatFullForNew = !ui.editingStaffId && activeStaffCount >= maxStaff;
+
+    return (
+      '<div class="card" style="border:1.5px solid #BAE6FD">' +
+        '<div class="row-between" style="flex-wrap:wrap;gap:6px">' +
+          '<div>' +
+            '<strong style="font-size:16px">👥 Staff Accounts, Login Limit & View Locks</strong>' +
+            '<div style="font-size:12px;color:var(--slate-500);margin-top:2px">Strict Plan Rule: <b>' + escapeHtml(planLabel) + '</b> allows <b>1 Owner + ' + maxStaff + ' Staff</b> (' + maxTotal + ' max people logged in).</div>' +
+          '</div>' +
+          '<span class="stage-badge" style="background:' + (activeStaffCount >= maxStaff ? 'var(--amber)' : 'var(--primary)') + '">Staff Seats: ' + activeStaffCount + ' / ' + maxStaff + '</span>' +
+        '</div>' +
+
+        '<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin:12px 0">' +
+          '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:10px">' +
+            '<div style="font-size:11px;font-weight:700;color:var(--slate-500)">ACTIVE STAFF ACCOUNTS</div>' +
+            '<div style="font-size:19px;font-weight:800;color:' + (activeStaffCount >= maxStaff ? 'var(--amber)' : 'var(--primary)') + '">' + activeStaffCount + ' / ' + maxStaff + ' Max Staff</div>' +
+          '</div>' +
+          '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:10px">' +
+            '<div style="font-size:11px;font-weight:700;color:var(--slate-500)">LOGGED-IN PEOPLE NOW</div>' +
+            '<div style="font-size:19px;font-weight:800;color:var(--green)">' + Math.max(1, sessions.length) + ' / ' + maxTotal + ' People</div>' +
+          '</div>' +
+        '</div>' +
+
+        (sessions.length > 0 ? (
+          '<div style="background:#F8FAFC;border:1px solid var(--slate-200);border-radius:12px;padding:10px;margin-bottom:12px">' +
+            '<div style="font-size:12px;font-weight:800;color:var(--slate-700);margin-bottom:6px">📱 Currently Logged-In Devices (' + sessions.length + ' / ' + maxTotal + ')</div>' +
+            sessions.map(se => {
+              const isOwnSess = String(se.role || "").toLowerCase() === "owner";
+              const isThisDevice = se.device_id && se.device_id === state.deviceId;
+              return (
+                '<div class="row-between" style="padding:6px 0;border-top:1px solid var(--slate-200);font-size:12px;flex-wrap:wrap;gap:6px">' +
+                  '<div>' +
+                    '<b>' + (isOwnSess ? '👑 ' : '👤 ') + escapeHtml(se.user_name) + '</b> (' + escapeHtml(se.mobile) + ') ' +
+                    '<span style="font-size:10px;font-weight:800;padding:2px 6px;border-radius:999px;background:' + (isOwnSess ? '#E0F2FE;color:#0369A1' : '#F3E8FF;color:#6B21A8') + '">' + escapeHtml(String(se.role || "").toUpperCase()) + '</span>' +
+                    (isThisDevice ? ' <span style="font-size:10px;font-weight:800;color:var(--green)">(This Device)</span>' : '') +
+                  '</div>' +
+                  (!isThisDevice ? '<button class="btn btn-rose btn-sm" style="min-height:30px;padding:3px 9px;font-size:11px" data-revoke-session="' + escapeHtml(se.session_id) + '">Sign Out Device</button>' : '') +
+                '</div>'
+              );
+            }).join("") +
+          '</div>'
+        ) : '') +
+
+        '<div style="margin-bottom:14px">' +
+          '<div style="font-size:13px;font-weight:800;margin-bottom:6px">Registered Staff Logins (' + staffList.length + ')</div>' +
+          (staffList.length === 0
+            ? '<div style="font-size:12px;color:var(--slate-500);background:var(--slate-50);padding:12px;border-radius:11px">No staff accounts created yet. Create up to <b>' + maxStaff + '</b> staff accounts below and lock/unlock which views each staff member can access.</div>'
+            : staffList.map(st => {
+                const p = st.permissions || DEFAULT_STAFF_PERMS;
+                return (
+                  '<div style="border:1px solid var(--slate-200);border-radius:12px;padding:11px;margin-bottom:8px;background:' + (st.is_active ? '#fff' : '#F8FAFC') + '">' +
+                    '<div class="row-between" style="flex-wrap:wrap;gap:6px">' +
+                      '<div>' +
+                        '<div style="font-weight:800;font-size:14px">👤 ' + escapeHtml(st.name) + ' <span style="font-size:12px;color:var(--slate-500);font-weight:600">(' + escapeHtml(st.mobile) + ')</span></div>' +
+                        '<div style="font-size:11px;margin-top:2px">' +
+                          '<span style="font-weight:800;color:var(--purple)">' + escapeHtml(String(st.role || "staff").toUpperCase()) + '</span> · ' +
+                          (st.is_active
+                            ? (st.within_plan_limit !== false
+                                ? '<span style="color:var(--green);font-weight:800">● ACTIVE SEAT</span>'
+                                : '<span style="color:var(--rose);font-weight:800">⚠️ OVER PLAN LIMIT (LOCKED)</span>')
+                            : '<span style="color:var(--slate-500);font-weight:800">○ INACTIVE (SEAT FREE)</span>') +
+                        '</div>' +
+                      '</div>' +
+                      '<div class="row" style="flex-wrap:wrap">' +
+                        '<button class="btn btn-outline btn-sm" style="min-height:34px;padding:4px 10px;font-size:12px" data-edit-staff="' + st.id + '">✏️ Edit Views & PIN</button>' +
+                        '<button class="btn btn-outline btn-sm" style="min-height:34px;padding:4px 10px;font-size:12px" data-toggle-staff-active="' + st.id + '">' + (st.is_active ? '⏸ Disable' : '▶ Enable') + '</button>' +
+                        '<button class="btn btn-rose btn-sm" style="min-height:34px;padding:4px 10px;font-size:12px" data-delete-staff="' + st.id + '">🗑️</button>' +
+                      '</div>' +
+                    '</div>' +
+                    '<div class="chips" style="margin:8px 0 0">' +
+                      STAFF_PERM_ITEMS.map(item => {
+                        const ok = !!p[item.key];
+                        return '<span style="font-size:11px;font-weight:700;padding:3px 8px;border-radius:999px;background:' + (ok ? '#DCFCE7;color:#166534' : '#F1F5F9;color:#64748B') + '">' +
+                          (ok ? '✅ ' : '🔒 ') + escapeHtml(item.label) +
+                        '</span>';
+                      }).join("") +
+                    '</div>' +
+                  '</div>'
+                );
+              }).join("")
+          ) +
+        '</div>' +
+
+        '<div style="background:#F8FAFC;border:1.5px solid var(--slate-200);border-radius:14px;padding:13px">' +
+          '<div class="row-between" style="margin-bottom:8px">' +
+            '<strong style="font-size:14px">' + (ui.editingStaffId ? ('✏️ Edit Staff Access & View Locks') : '＋ Add Dedicated Staff Login') + '</strong>' +
+            (ui.editingStaffId ? '<button class="btn btn-outline btn-sm" id="btn-cancel-edit-staff" style="min-height:32px;padding:3px 10px;font-size:12px">Cancel Edit</button>' : '') +
+          '</div>' +
+          (seatFullForNew ? (
+            '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:10px;padding:9px 11px;font-size:12px;font-weight:700;margin-bottom:10px">' +
+              '🔒 Plan Staff Limit Reached (' + activeStaffCount + '/' + maxStaff + ' Staff on ' + escapeHtml(planLabel) + '). Disable/delete a staff account above or upgrade your subscription plan to add more staff.' +
+            '</div>'
+          ) : '') +
+          '<div class="row" style="flex-wrap:wrap">' +
+            '<div class="field" style="flex:1;min-width:170px"><label>Staff Full Name *</label><input class="input" id="staff-form-name" placeholder="e.g. Ana Santos" value="' + escapeHtml(ui.staffFormName) + '"></div>' +
+            '<div class="field" style="flex:1;min-width:170px"><label>Staff Mobile Number (Login ID) *</label><input class="input" id="staff-form-mobile" type="tel" placeholder="e.g. 09181234567" value="' + escapeHtml(ui.staffFormMobile) + '"></div>' +
+          '</div>' +
+          '<div class="row" style="flex-wrap:wrap">' +
+            '<div class="field" style="flex:1;min-width:170px"><label>' + (ui.editingStaffId ? 'New PIN / Password (leave blank to keep)' : 'Staff PIN / Password (min 4 chars) *') + '</label><input class="input" id="staff-form-pin" type="password" placeholder="' + (ui.editingStaffId ? 'Keep current PIN' : 'e.g. 1234') + '" value="' + escapeHtml(ui.staffFormPin) + '"></div>' +
+            '<div class="field" style="flex:1;min-width:150px"><label>Role Label</label>' +
+              '<select class="input" id="staff-form-role">' +
+                '<option value="staff" ' + (ui.staffFormRole === "staff" ? 'selected' : '') + '>Laundry Staff</option>' +
+                '<option value="cashier" ' + (ui.staffFormRole === "cashier" ? 'selected' : '') + '>Cashier</option>' +
+                '<option value="manager" ' + (ui.staffFormRole === "manager" ? 'selected' : '') + '>Store Manager</option>' +
+              '</select>' +
+            '</div>' +
+          '</div>' +
+          '<div style="font-size:12px;font-weight:800;color:var(--slate-700);margin:6px 0">Owner View & Feature Locks (Tap to Allow ✅ or Lock 🔒):</div>' +
+          '<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:7px;margin-bottom:12px">' +
+            STAFF_PERM_ITEMS.map(item => {
+              const allowed = !!(ui.staffFormPerms && ui.staffFormPerms[item.key]);
+              return (
+                '<button type="button" data-toggle-staff-perm="' + item.key + '" style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 10px;border-radius:11px;cursor:pointer;text-align:left;font-size:12px;font-weight:800;border:1.5px solid ' +
+                  (allowed ? '#16A34A;background:#F0FDF4;color:#166534' : '#CBD5E1;background:#fff;color:#64748B') + '">' +
+                  '<span>' + item.icon + ' ' + escapeHtml(item.label) + '</span>' +
+                  '<span>' + (allowed ? '✅ Allowed' : '🔒 Locked') + '</span>' +
+                '</button>'
+              );
+            }).join("") +
+          '</div>' +
+          '<button class="btn btn-primary" id="btn-save-staff-member" ' + ((seatFullForNew || ui.savingStaff) ? 'disabled' : '') + '>' +
+            (ui.savingStaff ? 'Saving Staff Permissions...' : (ui.editingStaffId ? '💾 Update Staff & View Locks' : '＋ Create Staff Login & Save View Locks')) +
+          '</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
   function renderSettings() {
     const isOwner = canRole("settings_admin");
     const planSummary = (state.plans && state.plans.length > 0)
-      ? state.plans.map(p => p.name + ": ₱" + Number(p.monthly_php || 0).toFixed(2) + "/mo (₱" + Number(p.annual_php || 0).toFixed(2) + "/yr)").join(" · ")
-      : "Starter: ₱699.00/mo · Standard: ₱1,199.00/mo";
+      ? state.plans.map(p => p.name + ": ₱" + Number(p.monthly_php || 0).toFixed(2) + "/mo (1 Owner + " + Number(p.max_employees || 2) + " Staff)").join(" · ")
+      : "Starter: ₱699.00/mo (1 Owner + 2 Staff) · Standard: ₱1,199.00/mo (1 Owner + 5 Staff)";
     return (
+      (isOwner ? renderOwnerStaffManagementCard() : '') +
       '<div class="card">' +
         '<strong>Shop Configuration & Thermal Printer (PhP ₱)</strong>' +
         '<div class="field" style="margin-top:10px"><label>App / Shop Brand Label ' + (JB_BUILD_CONFIG.productionSaasMode ? '(Personalized via JB Admin Panel)' : '') + '</label>' +
@@ -1969,12 +2354,12 @@
 
   function renderBottomNav() {
     const items = [
-      { id: "dashboard", ico: "🏠", label: t("dashboard"), ok: true },
+      { id: "dashboard", ico: "🏠", label: t("dashboard"), ok: canRole("dashboard") },
       { id: "billing",   ico: "🧾", label: t("newBilling"), ok: canRole("billing") },
-      { id: "orders",    ico: "📦", label: t("orders"), ok: true },
+      { id: "orders",    ico: "📦", label: t("orders"), ok: canRole("orders") },
       { id: "customers", ico: "👥", label: t("customers"), ok: canRole("customers") },
       { id: "reports",   ico: "📊", label: t("reports"), ok: canRole("reports") },
-      { id: "settings",  ico: "⚙️", label: t("settings"), ok: true }
+      { id: "settings",  ico: "⚙️", label: t("settings"), ok: canRole("settings") }
     ].filter(i => i.ok);
 
     return '<nav class="bottom-nav">' + items.map(i =>
@@ -2112,11 +2497,17 @@
   }
 
   function bindAuthEvents() {
+    const portalOwner = document.getElementById("btn-portal-owner");
+    if (portalOwner) portalOwner.onclick = () => { ui.loginPortal = "owner"; ui.authError = ""; render(); };
+
+    const portalStaff = document.getElementById("btn-portal-staff");
+    if (portalStaff) portalStaff.onclick = () => { ui.loginPortal = "staff"; ui.authError = ""; render(); };
+
     const swReg = document.getElementById("btn-switch-reg");
-    if (swReg) swReg.onclick = () => { ui.authMode = "register"; render(); };
+    if (swReg) swReg.onclick = () => { ui.authMode = "register"; ui.authError = ""; render(); };
 
     const swLog = document.getElementById("btn-switch-login");
-    if (swLog) swLog.onclick = () => { ui.authMode = "login"; render(); };
+    if (swLog) swLog.onclick = () => { ui.authMode = "login"; ui.authError = ""; render(); };
 
     const authUpd = document.getElementById("btn-auth-check-update");
     if (authUpd) authUpd.onclick = () => { checkForAppUpdate(true); };
@@ -2125,8 +2516,11 @@
       btn.onclick = () => {
         const emp = state.employees.find(e => String(e.id) === btn.getAttribute("data-quick-emp"));
         if (emp) {
-          state.currentUser = emp;
-          ui.tab = emp.role === "staff" ? "orders" : "dashboard";
+          state.currentUser = Object.assign({}, emp, {
+            permissions: emp.role === "owner" ? Object.assign({}, OWNER_PERMS) : Object.assign({}, DEFAULT_STAFF_PERMS, emp.permissions || {})
+          });
+          ui.authError = "";
+          ui.tab = getFirstAllowedTab();
           persist();
           render();
         }
@@ -2137,7 +2531,13 @@
     if (loginBtn) loginBtn.onclick = async () => {
       const mob = document.getElementById("login-mobile").value.trim();
       const pin = document.getElementById("login-pin").value.trim();
-      if (!mob || !pin) { toast("Enter mobile number and password/PIN."); return; }
+      if (!mob || !pin) {
+        ui.authError = "Enter mobile number and password / PIN.";
+        render();
+        toast(ui.authError);
+        return;
+      }
+      ui.authError = "";
 
       const base = getActiveApiBase();
       if (base) {
@@ -2145,7 +2545,12 @@
           const res = await apiFetch(base + "/auth/login", {
             method: "POST",
             headers: { "Content-Type": "application/json", "Accept": "application/json" },
-            body: JSON.stringify({ mobile: mob, password: pin })
+            body: JSON.stringify({
+              mobile: mob,
+              password: pin,
+              login_type: ui.loginPortal,
+              device_id: state.deviceId
+            })
           });
           const data = await res.json();
           if (res.ok && data.ok) {
@@ -2163,36 +2568,70 @@
               authToken: data.token,
               apiBaseUrl: base
             });
+            if (data.plan_limits) state.planLimits = data.plan_limits;
+            state.staffMembers = Array.isArray(data.staff_members) ? data.staff_members : [];
+            state.activeSessions = Array.isArray(data.active_sessions) ? data.active_sessions : [];
             state.linkedStores = Array.isArray(data.linked_stores) ? data.linked_stores : [];
             state.allStoresSummary = data.all_stores_summary || null;
             document.title = state.shop.name;
-            state.currentUser = { id: data.user.id, name: data.user.name, mobile: data.user.mobile, pin: pin, role: data.user.role, active: true };
+            const resolvedRole = String(data.user.role || "staff").toLowerCase();
+            const resolvedPerms = resolvedRole === "owner"
+              ? Object.assign({}, OWNER_PERMS)
+              : Object.assign({}, DEFAULT_STAFF_PERMS, data.user.permissions || {});
+            state.currentUser = {
+              id: data.user.id,
+              name: data.user.name,
+              mobile: data.user.mobile,
+              pin: pin,
+              role: resolvedRole,
+              active: true,
+              permissions: resolvedPerms,
+              verifiedCloud: true
+            };
             const exIdx = state.employees.findIndex(e => e.mobile === mob);
             if (exIdx >= 0) state.employees[exIdx] = state.currentUser;
             else state.employees.unshift(state.currentUser);
-            ui.tab = data.user.role === "staff" ? "orders" : "dashboard";
+            ui.authError = "";
+            resetStaffForm();
+            ui.tab = getFirstAllowedTab();
             saveCurrentStoreVault();
             persist();
             render();
             tryCloudSync(false);
             return;
-          } else if (res.status === 401 || res.status === 403) {
-            toast(data.message || "Invalid login credentials.");
+          } else {
+            ui.authError = data.message || "Invalid login credentials.";
+            render();
+            toast(ui.authError);
             return;
           }
         } catch (e) {
-          // Offline fallback to cached employee credentials on device
+          // Network unreachable: only allow offline cached login for previously cloud-verified user matching selected portal
         }
       }
 
-      const match = state.employees.find(e => e.active && e.mobile === mob && e.pin === pin);
+      const match = state.employees.find(e => {
+        if (!e.active || e.mobile !== mob || e.pin !== pin) return false;
+        const isOwn = String(e.role || "").toLowerCase() === "owner";
+        if (ui.loginPortal === "owner" && !isOwn) return false;
+        if (ui.loginPortal === "staff" && isOwn) return false;
+        if (JB_BUILD_CONFIG.productionSaasMode && !e.verifiedCloud) return false;
+        return true;
+      });
       if (match) {
-        state.currentUser = match;
-        ui.tab = match.role === "staff" ? "orders" : "dashboard";
+        state.currentUser = Object.assign({}, match, {
+          permissions: String(match.role || "").toLowerCase() === "owner"
+            ? Object.assign({}, OWNER_PERMS)
+            : Object.assign({}, DEFAULT_STAFF_PERMS, match.permissions || {})
+        });
+        ui.authError = "";
+        ui.tab = getFirstAllowedTab();
         persist();
         render();
       } else {
-        toast("Cannot verify credentials (check password or internet connection).");
+        ui.authError = "Cannot reach server to verify login & plan seat limit. Please check your internet connection.";
+        render();
+        toast(ui.authError);
       }
     };
 
@@ -2211,7 +2650,7 @@
           const res = await apiFetch(base + "/auth/register-shop", {
             method: "POST",
             headers: { "Content-Type": "application/json", "Accept": "application/json" },
-            body: JSON.stringify({ shop_name: sName, owner_name: oName, mobile: mob, password: pin, currency_code: "PHP" })
+            body: JSON.stringify({ shop_name: sName, owner_name: oName, mobile: mob, password: pin, currency_code: "PHP", device_id: state.deviceId })
           });
           const data = await res.json();
           if (res.ok && data.ok) {
@@ -2230,12 +2669,16 @@
               currency: "PHP",
               decimals: 2
             });
+            if (data.plan_limits) state.planLimits = data.plan_limits;
+            state.staffMembers = Array.isArray(data.staff_members) ? data.staff_members : [];
+            state.activeSessions = Array.isArray(data.active_sessions) ? data.active_sessions : [];
             state.linkedStores = Array.isArray(data.linked_stores) ? data.linked_stores : [];
             state.allStoresSummary = data.all_stores_summary || null;
             document.title = state.shop.name;
-            const owner = { id: data.user.id, name: oName, mobile: mob, pin: pin, role: "owner", active: true };
+            const owner = { id: data.user.id, name: oName, mobile: mob, pin: pin, role: "owner", active: true, permissions: Object.assign({}, OWNER_PERMS), verifiedCloud: true };
             state.employees = [owner];
             state.currentUser = owner;
+            ui.authError = "";
             ui.tab = "dashboard";
             saveCurrentStoreVault();
             persist();
@@ -2243,12 +2686,16 @@
             toast(state.linkedStores.length > 1 ? ("Added branch #" + state.linkedStores.length + " to your Owner Account!") : "14-Day Free Trial Activated!");
             return;
           } else if (res.status === 422) {
-            toast(data.message || "Registration validation failed.");
+            ui.authError = data.message || "Registration validation failed.";
+            render();
+            toast(ui.authError);
             return;
           }
         } catch (e) {
           if (JB_BUILD_CONFIG.productionSaasMode) {
-            toast("Internet connection required to register a new shop trial.");
+            ui.authError = "Internet connection required to register a new shop trial.";
+            render();
+            toast(ui.authError);
             return;
           }
         }
@@ -2259,7 +2706,7 @@
       state.shop.currency = cur;
       state.shop.decimals = 2;
       state.shop.vatRate = 12.0;
-      const owner = { id: Date.now(), name: oName, mobile: mob, pin: pin, role: "owner", active: true };
+      const owner = { id: Date.now(), name: oName, mobile: mob, pin: pin, role: "owner", active: true, permissions: Object.assign({}, OWNER_PERMS) };
       state.employees.unshift(owner);
       state.currentUser = owner;
       ui.tab = "dashboard";
@@ -2275,8 +2722,18 @@
       else tryCloudSync(true);
     };
 
+    const topLogoutBtn = document.getElementById("btn-topbar-logout");
+    if (topLogoutBtn) topLogoutBtn.onclick = () => { performLogout(""); };
+
     const openSw = document.getElementById("btn-open-store-switcher");
-    if (openSw) openSw.onclick = () => { ui.showStoreSwitcherModal = true; render(); };
+    if (openSw) openSw.onclick = () => {
+      if (!canUseStoreSwitcher()) {
+        toast("Store switching is locked for your staff account by the Store Owner.");
+        return;
+      }
+      ui.showStoreSwitcherModal = true;
+      render();
+    };
 
     const closeSw = document.getElementById("btn-close-store-switcher");
     const swBg = document.getElementById("modal-store-switcher-bg");
@@ -2629,13 +3086,152 @@
     const checkUpdBtn = document.getElementById("btn-check-update");
     if (checkUpdBtn) checkUpdBtn.onclick = () => { checkForAppUpdate(true); };
 
+    // Owner Staff Accounts, Login Seat Limit & View Lock Events
+    const sfName = document.getElementById("staff-form-name");
+    if (sfName) sfName.oninput = () => { ui.staffFormName = sfName.value; };
+    const sfMob = document.getElementById("staff-form-mobile");
+    if (sfMob) sfMob.oninput = () => { ui.staffFormMobile = sfMob.value; };
+    const sfPin = document.getElementById("staff-form-pin");
+    if (sfPin) sfPin.oninput = () => { ui.staffFormPin = sfPin.value; };
+    const sfRole = document.getElementById("staff-form-role");
+    if (sfRole) sfRole.onchange = () => { ui.staffFormRole = sfRole.value; };
+
+    document.querySelectorAll("[data-toggle-staff-perm]").forEach(btn => {
+      btn.onclick = () => {
+        const k = btn.getAttribute("data-toggle-staff-perm");
+        if (!ui.staffFormPerms) ui.staffFormPerms = Object.assign({}, DEFAULT_STAFF_PERMS);
+        ui.staffFormPerms[k] = !ui.staffFormPerms[k];
+        const anyView = ["dashboard", "billing", "orders", "customers", "reports", "settings"].some(vk => !!ui.staffFormPerms[vk]);
+        if (!anyView) {
+          ui.staffFormPerms.orders = true;
+          toast("At least one app view must remain enabled (Orders kept active).");
+        }
+        render();
+      };
+    });
+
+    const cancelEditStaff = document.getElementById("btn-cancel-edit-staff");
+    if (cancelEditStaff) cancelEditStaff.onclick = () => {
+      resetStaffForm();
+      render();
+    };
+
+    document.querySelectorAll("[data-edit-staff]").forEach(btn => {
+      btn.onclick = () => {
+        const sid = Number(btn.getAttribute("data-edit-staff"));
+        const st = (state.staffMembers || []).find(x => Number(x.id) === sid);
+        if (!st) return;
+        ui.editingStaffId = st.id;
+        ui.staffFormName = st.name || "";
+        ui.staffFormMobile = st.mobile || "";
+        ui.staffFormPin = "";
+        ui.staffFormRole = st.role || "staff";
+        ui.staffFormActive = !!st.is_active;
+        ui.staffFormPerms = Object.assign({}, DEFAULT_STAFF_PERMS, st.permissions || {});
+        render();
+      };
+    });
+
+    async function callOwnerStaffApi(endpoint, payload, okMsg) {
+      const base = getActiveApiBase();
+      if (!base || !state.shop.authToken) {
+        toast("Sign in online as Store Owner to manage cloud staff seats & permissions.");
+        return false;
+      }
+      try {
+        const res = await apiFetch(base + endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": "Bearer " + state.shop.authToken
+          },
+          body: JSON.stringify(Object.assign({ shop_id: Number(state.shop.id) || 0 }, payload))
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          if (data.plan_limits) state.planLimits = data.plan_limits;
+          if (Array.isArray(data.staff_members)) state.staffMembers = data.staff_members;
+          if (Array.isArray(data.active_sessions)) state.activeSessions = data.active_sessions;
+          persist();
+          if (okMsg) toast(okMsg);
+          return true;
+        } else {
+          toast(data.message || "Could not update staff settings.");
+          return false;
+        }
+      } catch (err) {
+        toast("Internet connection required to update staff seats & permissions.");
+        return false;
+      }
+    }
+
+    const saveStaffBtn = document.getElementById("btn-save-staff-member");
+    if (saveStaffBtn) saveStaffBtn.onclick = async () => {
+      const sName = (ui.staffFormName || "").trim();
+      const sMob = (ui.staffFormMobile || "").trim();
+      const sPin = (ui.staffFormPin || "").trim();
+      if (!sName || !sMob) { toast("Enter staff full name and mobile number."); return; }
+      if (!ui.editingStaffId && sPin.length < 4) { toast("Enter a staff PIN / password (at least 4 characters)."); return; }
+      if (sPin && sPin.length < 4) { toast("Staff PIN / password must be at least 4 characters."); return; }
+      ui.savingStaff = true;
+      render();
+      const ok = await callOwnerStaffApi("/owner/staff/save", {
+        staff_id: ui.editingStaffId || 0,
+        name: sName,
+        mobile: sMob,
+        password: sPin,
+        role: ui.staffFormRole || "staff",
+        is_active: ui.editingStaffId ? ui.staffFormActive : true,
+        permissions: ui.staffFormPerms || DEFAULT_STAFF_PERMS
+      }, ui.editingStaffId ? "Staff access & view locks updated!" : "Staff login created!");
+      ui.savingStaff = false;
+      if (ok) resetStaffForm();
+      render();
+    };
+
+    document.querySelectorAll("[data-toggle-staff-active]").forEach(btn => {
+      btn.onclick = async () => {
+        const sid = Number(btn.getAttribute("data-toggle-staff-active"));
+        const st = (state.staffMembers || []).find(x => Number(x.id) === sid);
+        if (!st) return;
+        await callOwnerStaffApi("/owner/staff/save", {
+          staff_id: st.id,
+          name: st.name,
+          mobile: st.mobile,
+          password: "",
+          role: st.role || "staff",
+          is_active: !st.is_active,
+          permissions: st.permissions || DEFAULT_STAFF_PERMS
+        }, !st.is_active ? ("Enabled " + st.name) : ("Disabled " + st.name + " & freed login seat"));
+        render();
+      };
+    });
+
+    document.querySelectorAll("[data-delete-staff]").forEach(btn => {
+      btn.onclick = async () => {
+        const sid = Number(btn.getAttribute("data-delete-staff"));
+        const st = (state.staffMembers || []).find(x => Number(x.id) === sid);
+        if (!st) return;
+        if (typeof confirm === "function" && !confirm("Remove staff login for " + st.name + " (" + st.mobile + ")?")) return;
+        const ok = await callOwnerStaffApi("/owner/staff/delete", { staff_id: st.id }, "Removed staff account " + st.name);
+        if (ok && ui.editingStaffId === st.id) resetStaffForm();
+        render();
+      };
+    });
+
+    document.querySelectorAll("[data-revoke-session]").forEach(btn => {
+      btn.onclick = async () => {
+        const sessId = btn.getAttribute("data-revoke-session");
+        if (!sessId) return;
+        await callOwnerStaffApi("/owner/sessions/revoke", { session_id: sessId }, "Signed out device & freed login slot!");
+        render();
+      };
+    });
+
     const logoutBtn = document.getElementById("btn-logout");
     if (logoutBtn) logoutBtn.onclick = () => {
-      saveCurrentStoreVault();
-      state.currentUser = null;
-      ui.showStoreSwitcherModal = false;
-      persist();
-      render();
+      performLogout("");
     };
 
     // Modal Events

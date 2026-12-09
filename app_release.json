@@ -1,6 +1,6 @@
 {
-    "version_code":  10,
-    "version_name":  "1.0.10",
-    "release_notes":  "Updated Summary of Orders Excel (.xlsx) export columns to Order No., Invoice No., Date, Customer, Mobile No., and Total.",
+    "version_code":  11,
+    "version_name":  "1.0.11",
+    "release_notes":  "Added Dedicated Staff Sign-In, strict plan-based Staff \u0026 Login limits (1 Owner + max plan staff), and Owner-controlled locks for Store Switching, Reports, and all app views.",
     "force_update":  false
 }

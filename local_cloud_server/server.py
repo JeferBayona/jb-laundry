@@ -339,6 +339,19 @@ def init_db() -> None:
             updated_at TEXT NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS active_sessions (
+            session_id TEXT PRIMARY KEY,
+            shop_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            user_name TEXT NOT NULL,
+            mobile TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """,
     ]
 
     with db_session() as db:
@@ -350,6 +363,7 @@ def init_db() -> None:
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS app_label TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS owner_mobile TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS parent_shop_id INTEGER")
+            db.execute("ALTER TABLE shop_users ADD COLUMN IF NOT EXISTS permissions_json TEXT")
         else:
             cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
             if "grace_ends_at" not in cols:
@@ -360,6 +374,9 @@ def init_db() -> None:
                 db.execute("ALTER TABLE shops ADD COLUMN owner_mobile TEXT")
             if "parent_shop_id" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN parent_shop_id INTEGER")
+            u_cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shop_users)")}
+            if "permissions_json" not in u_cols:
+                db.execute("ALTER TABLE shop_users ADD COLUMN permissions_json TEXT")
         db.execute("UPDATE shops SET app_label = name WHERE app_label IS NULL OR app_label = ''")
         db.execute("UPDATE shops SET owner_mobile = phone WHERE owner_mobile IS NULL OR owner_mobile = ''")
 
@@ -516,10 +533,96 @@ def mobile_variants(phone_val: str) -> list[str]:
     return variants
 
 
-def serialize_shop_payload(shop: dict[str, Any]) -> dict[str, Any]:
+DEFAULT_STAFF_PERMISSIONS: dict[str, bool] = {
+    "dashboard": True,
+    "billing": True,
+    "orders": True,
+    "payments": True,
+    "customers": True,
+    "reports": False,
+    "settings": False,
+    "store_switch": False,
+}
+OWNER_PERMISSIONS: dict[str, bool] = {k: True for k in DEFAULT_STAFF_PERMISSIONS}
+
+
+def parse_user_permissions(user_row: dict[str, Any] | None) -> dict[str, bool]:
+    if not user_row or str(user_row.get("role") or "").lower() == "owner":
+        return dict(OWNER_PERMISSIONS)
+    raw = user_row.get("permissions_json")
+    parsed: dict[str, Any] = {}
+    if raw:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except Exception:
+            parsed = {}
+    perms = {k: bool(parsed.get(k, dv)) for k, dv in DEFAULT_STAFF_PERMISSIONS.items()}
+    view_keys = ("dashboard", "billing", "orders", "customers", "reports", "settings")
+    if not any(perms[vk] for vk in view_keys):
+        perms["orders"] = True
+    return perms
+
+
+def prune_expired_sessions(db: DbSession) -> None:
+    cutoff = (utc_now() - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.execute("DELETE FROM active_sessions WHERE last_seen_at < ?", (cutoff,))
+
+
+def get_shop_plan_limits(db: DbSession, shop: dict[str, Any]) -> dict[str, Any]:
+    plan = db.fetchone("SELECT code, name, max_employees FROM plans WHERE code = ?", (shop["plan_code"],)) or {
+        "code": shop["plan_code"],
+        "name": shop["plan_code"].capitalize(),
+        "max_employees": 2,
+    }
+    max_staff = max(1, int(plan.get("max_employees") or 2))
+    return {
+        "plan_code": plan["code"],
+        "plan_name": plan["name"],
+        "max_staff": max_staff,
+        "max_total_logins": 1 + max_staff,
+    }
+
+
+def get_eligible_staff_ids_for_shop(db: DbSession, shop_id: int, max_staff: int) -> set[int]:
+    rows = db.fetchall(
+        "SELECT id FROM shop_users WHERE shop_id = ? AND role != 'owner' AND is_active = 1 ORDER BY id ASC",
+        (shop_id,),
+    )
+    return {int(r["id"]) for r in rows[:max_staff]}
+
+
+def get_shop_staff_and_sessions(db: DbSession, shop_id: int, max_staff: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    prune_expired_sessions(db)
+    eligible = get_eligible_staff_ids_for_shop(db, shop_id, max_staff)
+    staff_rows = db.fetchall(
+        "SELECT id, shop_id, name, mobile, role, is_active, permissions_json, created_at FROM shop_users WHERE shop_id = ? AND role != 'owner' ORDER BY id ASC",
+        (shop_id,),
+    )
+    staff_out = []
+    for sr in staff_rows:
+        uid = int(sr["id"])
+        staff_out.append({
+            "id": uid,
+            "shop_id": int(sr["shop_id"]),
+            "name": sr["name"],
+            "mobile": sr["mobile"],
+            "role": sr["role"],
+            "is_active": bool(sr["is_active"]),
+            "within_plan_limit": (uid in eligible) if sr["is_active"] else False,
+            "permissions": parse_user_permissions(sr),
+            "created_at": sr["created_at"],
+        })
+    sess_rows = db.fetchall(
+        "SELECT session_id, shop_id, user_id, role, device_id, user_name, mobile, last_seen_at, created_at FROM active_sessions WHERE shop_id = ? ORDER BY last_seen_at DESC",
+        (shop_id,),
+    )
+    return (staff_out, [dict(x) for x in sess_rows])
+
+
+def serialize_shop_payload(shop: dict[str, Any], max_staff: int | None = None) -> dict[str, Any]:
     label = shop.get("app_label") or shop["name"]
     disp_phone = clean_display_phone(shop["phone"])
-    return {
+    out = {
         "id": int(shop["id"]),
         "name": label,
         "appLabel": label,
@@ -535,6 +638,9 @@ def serialize_shop_payload(shop: dict[str, Any]) -> dict[str, Any]:
         "expiresAt": shop["expires_at"],
         "graceEndsAt": shop["grace_ends_at"],
     }
+    if max_staff is not None:
+        out["maxStaff"] = max_staff
+    return out
 
 
 def create_new_branch_shop(
@@ -1005,12 +1111,13 @@ def handle_http_request(
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
         return json_resp(200, {"ok": True, "currency": "PHP", "plans": plans})
 
-    # ---------------- SHOP CLOUD REGISTRATION & LOGIN (WITH MULTI-STORE OWNER SUPPORT) ----------------
+    # ---------------- SHOP CLOUD REGISTRATION & LOGIN (WITH PLAN SEAT CAP & DEDICATED STAFF LOGIN) ----------------
     if method == "POST" and path == "/api/v1/auth/register-shop":
         shop_name = (body.get("shop_name") or "").strip()
         owner_name = (body.get("owner_name") or "Shop Owner").strip()
         mobile = clean_display_phone(body.get("mobile") or "")
         password = (body.get("password") or "").strip()
+        device_id = (body.get("device_id") or f"dev-{secrets.token_hex(6)}").strip()[:80]
         if not shop_name or not mobile or len(password) < 4:
             return json_resp(422, {"ok": False, "message": "Shop name, mobile number, and password (min 4 chars) are required."})
 
@@ -1033,14 +1140,31 @@ def handle_http_request(
                 (shop["id"], f"{shop_name} ({mobile})", now),
             )
             accessible = get_accessible_shops(db, mobile, "owner", int(shop["id"]))
+            acc_ids = [int(s["id"]) for s in accessible]
+            if acc_ids:
+                ph_acc = ",".join("?" for _ in acc_ids)
+                db.execute(f"DELETE FROM active_sessions WHERE role = 'owner' AND shop_id IN ({ph_acc})", tuple(acc_ids))
+            db.execute("DELETE FROM active_sessions WHERE device_id = ?", (device_id,))
+            session_id = "sess-" + secrets.token_hex(16)
+            db.execute(
+                """INSERT INTO active_sessions (session_id, shop_id, user_id, role, device_id, user_name, mobile, last_seen_at, created_at)
+                   VALUES (?, ?, ?, 'owner', ?, ?, ?, ?, ?)""",
+                (session_id, int(shop["id"]), int(user_row["id"]), device_id, owner_name, mobile, now, now),
+            )
+            limits = get_shop_plan_limits(db, shop)
+            staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), limits["max_staff"])
             linked_stores, all_summary = build_linked_stores_performance(db, accessible)
 
-        tok = create_token({"scope": "shop_user", "shop_id": int(shop["id"]), "user_id": int(user_row["id"]), "mobile": mobile, "role": "owner"})
+        tok = create_token({"scope": "shop_user", "shop_id": int(shop["id"]), "user_id": int(user_row["id"]), "mobile": mobile, "role": "owner", "sid": session_id})
         return json_resp(201, {
             "ok": True,
             "token": tok,
-            "user": {"id": int(user_row["id"]), "name": owner_name, "mobile": mobile, "role": "owner"},
-            "shop": serialize_shop_payload(shop),
+            "session_id": session_id,
+            "user": {"id": int(user_row["id"]), "name": owner_name, "mobile": mobile, "role": "owner", "permissions": dict(OWNER_PERMISSIONS)},
+            "shop": serialize_shop_payload(shop, limits["max_staff"]),
+            "plan_limits": limits,
+            "staff_members": staff_list,
+            "active_sessions": sess_list,
             "linked_stores": linked_stores,
             "all_stores_summary": all_summary,
         })
@@ -1048,9 +1172,12 @@ def handle_http_request(
     if method == "POST" and path == "/api/v1/auth/login":
         mobile = clean_display_phone(body.get("mobile") or "")
         password = (body.get("password") or "").strip()
+        login_type = (body.get("login_type") or "").strip().lower()  # 'owner' | 'staff' | ''
+        device_id = (body.get("device_id") or f"dev-{secrets.token_hex(6)}").strip()[:80]
         req_shop_id = int(body.get("shop_id") or 0)
         mob_list = mobile_variants(mobile)
         with db_session() as db:
+            prune_expired_sessions(db)
             if not mob_list:
                 return json_resp(401, {"ok": False, "code": "INVALID_CREDENTIALS", "message": "Invalid mobile number or password."})
             ph = ",".join("?" for _ in mob_list)
@@ -1059,48 +1186,185 @@ def handle_http_request(
             if not matched_users:
                 return json_resp(401, {"ok": False, "code": "INVALID_CREDENTIALS", "message": "Invalid mobile number or password."})
 
-            primary_user = matched_users[0]
-            role = "owner" if any(u["role"] == "owner" for u in matched_users) else primary_user["role"]
-            accessible = get_accessible_shops(db, primary_user["mobile"], role, int(primary_user["shop_id"]), int(primary_user["id"]))
-            if not accessible:
-                return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "This shop account is suspended. Contact JB Technologies support."})
+            if login_type == "staff":
+                staff_matches = [u for u in matched_users if str(u["role"]).lower() != "owner"]
+                if not staff_matches:
+                    return json_resp(403, {"ok": False, "code": "WRONG_LOGIN_PORTAL", "message": "This is a Store Owner account. Please switch to the Owner Sign In tab."})
+                matched_users = staff_matches
+            elif login_type == "owner":
+                owner_matches = [u for u in matched_users if str(u["role"]).lower() == "owner"]
+                if not owner_matches:
+                    return json_resp(403, {"ok": False, "code": "WRONG_LOGIN_PORTAL", "message": "Staff accounts must sign in using the Dedicated Staff Sign In tab."})
+                matched_users = owner_matches
 
-            shop = next((s for s in accessible if int(s["id"]) == req_shop_id), accessible[0])
-            user_for_shop = next((u for u in matched_users if int(u["shop_id"]) == int(shop["id"])), primary_user)
+            primary_user = matched_users[0]
+            role = "owner" if any(str(u["role"]).lower() == "owner" for u in matched_users) else str(primary_user["role"]).lower()
+
+            if role == "owner":
+                accessible = get_accessible_shops(db, primary_user["mobile"], "owner", int(primary_user["shop_id"]), int(primary_user["id"]))
+                if not accessible:
+                    return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "This shop account is suspended. Contact JB Technologies support."})
+                shop = next((s for s in accessible if int(s["id"]) == req_shop_id), accessible[0])
+                user_for_shop = next((u for u in matched_users if int(u["shop_id"]) == int(shop["id"])), primary_user)
+                limits = get_shop_plan_limits(db, shop)
+                perms = dict(OWNER_PERMISSIONS)
+
+                # Enforce at most 1 active Owner device across this owner's stores (replacing any older Owner session)
+                acc_ids = [int(s["id"]) for s in accessible]
+                if acc_ids:
+                    ph_acc = ",".join("?" for _ in acc_ids)
+                    db.execute(f"DELETE FROM active_sessions WHERE role = 'owner' AND shop_id IN ({ph_acc})", tuple(acc_ids))
+                db.execute("DELETE FROM active_sessions WHERE device_id = ?", (device_id,))
+            else:
+                # Staff account login: strictly enforce subscribed plan's max_staff seat limit AND concurrent logged-in staff device limit
+                user_for_shop = next((u for u in matched_users if int(u["shop_id"]) == req_shop_id), primary_user) if req_shop_id else primary_user
+                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (user_for_shop["shop_id"],))
+                if not shop or not shop["is_active"]:
+                    return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "This shop account is suspended. Contact your Store Owner."})
+                shop = resolve_shop_subscription_status(db, shop)
+                limits = get_shop_plan_limits(db, shop)
+                max_staff = limits["max_staff"]
+
+                eligible_ids = get_eligible_staff_ids_for_shop(db, int(shop["id"]), max_staff)
+                if int(user_for_shop["id"]) not in eligible_ids:
+                    return json_resp(403, {
+                        "ok": False,
+                        "code": "PLAN_STAFF_LIMIT_EXCEEDED",
+                        "message": f"Plan limit reached: {limits['plan_name']} allows 1 Owner + {max_staff} Staff. Ask your Store Owner to free a staff seat or upgrade the plan.",
+                    })
+
+                # Clear any prior session from this exact same device first
+                db.execute("DELETE FROM active_sessions WHERE device_id = ?", (device_id,))
+
+                # Block sharing 1 staff login across 2 different devices simultaneously
+                other_dev = db.fetchone(
+                    "SELECT device_id FROM active_sessions WHERE user_id = ? AND device_id != ?",
+                    (user_for_shop["id"], device_id),
+                )
+                if other_dev:
+                    return json_resp(403, {
+                        "ok": False,
+                        "code": "ALREADY_LOGGED_IN_OTHER_DEVICE",
+                        "message": "This staff account is already logged in on another device. Sign out there first or ask the Store Owner to revoke that session.",
+                    })
+
+                # Strictly enforce max_staff concurrent staff logins on this store
+                cur_staff_sess = int((db.fetchone(
+                    "SELECT COUNT(*) AS c FROM active_sessions WHERE shop_id = ? AND role != 'owner'",
+                    (shop["id"],),
+                ) or {}).get("c") or 0)
+                if cur_staff_sess >= max_staff:
+                    return json_resp(403, {
+                        "ok": False,
+                        "code": "MAX_LOGGED_IN_USERS_REACHED",
+                        "message": f"Maximum logged-in users reached for {limits['plan_name']} (1 Owner + {max_staff} Staff). Another staff member must sign out first.",
+                    })
+
+                perms = parse_user_permissions(user_for_shop)
+                if perms.get("store_switch"):
+                    accessible = get_accessible_shops(db, clean_display_phone(shop.get("owner_mobile") or shop["phone"]), "owner", int(shop["id"]))
+                else:
+                    accessible = [shop]
+
+            now = utc_now_iso()
+            session_id = "sess-" + secrets.token_hex(16)
+            db.execute(
+                """INSERT INTO active_sessions (session_id, shop_id, user_id, role, device_id, user_name, mobile, last_seen_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, int(shop["id"]), int(user_for_shop["id"]), role, device_id, user_for_shop["name"], user_for_shop["mobile"], now, now),
+            )
+            staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), limits["max_staff"]) if role == "owner" else ([], [])
             linked_stores, all_summary = build_linked_stores_performance(db, accessible)
 
         tok = create_token({
             "scope": "shop_user",
             "shop_id": int(shop["id"]),
             "user_id": int(user_for_shop["id"]),
-            "mobile": mobile,
+            "mobile": user_for_shop["mobile"],
             "role": role,
+            "sid": session_id,
         })
         return json_resp(200, {
             "ok": True,
             "token": tok,
-            "user": {"id": int(user_for_shop["id"]), "name": user_for_shop["name"], "mobile": mobile, "role": role},
-            "shop": serialize_shop_payload(shop),
+            "session_id": session_id,
+            "user": {
+                "id": int(user_for_shop["id"]),
+                "name": user_for_shop["name"],
+                "mobile": user_for_shop["mobile"],
+                "role": role,
+                "permissions": perms,
+            },
+            "shop": serialize_shop_payload(shop, limits["max_staff"]),
+            "plan_limits": limits,
+            "staff_members": staff_list,
+            "active_sessions": sess_list,
             "linked_stores": linked_stores,
             "all_stores_summary": all_summary,
         })
+
+    if method == "POST" and path == "/api/v1/auth/logout":
+        claims = verify_token(extract_bearer(headers))
+        dev_id = (body.get("device_id") or "").strip()
+        with db_session() as db:
+            if claims and claims.get("sid"):
+                db.execute("DELETE FROM active_sessions WHERE session_id = ?", (claims["sid"],))
+            if dev_id:
+                db.execute("DELETE FROM active_sessions WHERE device_id = ?", (dev_id,))
+        return json_resp(200, {"ok": True})
 
     if method == "POST" and path == "/api/v1/auth/switch-store":
         claims = verify_token(extract_bearer(headers))
         if not claims or claims.get("scope") != "shop_user":
             return json_resp(401, {"ok": False, "code": "AUTH_REQUIRED", "message": "Sign-in required to switch stores."})
         target_shop_id = int(body.get("shop_id") or 0)
+        sid_claim = str(claims.get("sid") or "")
         with db_session() as db:
-            accessible = get_accessible_shops(
-                db,
-                str(claims.get("mobile") or ""),
-                str(claims.get("role") or "owner"),
-                int(claims.get("shop_id") or 0),
-                int(claims.get("user_id") or 0),
-            )
+            prune_expired_sessions(db)
+            u_live = db.fetchone("SELECT * FROM shop_users WHERE id = ? AND is_active = 1", (int(claims.get("user_id") or 0),))
+            if not u_live:
+                return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Account deactivated or removed."})
+            if sid_claim:
+                sess = db.fetchone("SELECT * FROM active_sessions WHERE session_id = ?", (sid_claim,))
+                if not sess:
+                    return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Session ended or active on another device."})
+
+            live_role = str(u_live["role"]).lower()
+            live_perms = parse_user_permissions(u_live)
+            if live_role != "owner":
+                if not live_perms.get("store_switch", False):
+                    return json_resp(403, {"ok": False, "code": "STORE_SWITCH_LOCKED", "message": "Store switching is locked for your staff account by the Store Owner."})
+                cur_s = db.fetchone("SELECT * FROM shops WHERE id = ?", (int(claims.get("shop_id") or u_live["shop_id"]),))
+                owner_mob_ref = clean_display_phone((cur_s or {}).get("owner_mobile") or (cur_s or {}).get("phone") or "")
+                accessible = get_accessible_shops(db, owner_mob_ref, "owner", int((cur_s or {}).get("id") or 0))
+            else:
+                accessible = get_accessible_shops(
+                    db,
+                    str(claims.get("mobile") or u_live["mobile"] or ""),
+                    "owner",
+                    int(claims.get("shop_id") or 0),
+                    int(u_live["id"]),
+                )
+
             shop = next((s for s in accessible if int(s["id"]) == target_shop_id), None)
             if not shop:
                 return json_resp(403, {"ok": False, "message": "Store not linked to your account or currently suspended."})
+
+            limits = get_shop_plan_limits(db, shop)
+            if live_role != "owner" and sid_claim:
+                other_staff_cnt = int((db.fetchone(
+                    "SELECT COUNT(*) AS c FROM active_sessions WHERE shop_id = ? AND role != 'owner' AND session_id != ?",
+                    (shop["id"], sid_claim),
+                ) or {}).get("c") or 0)
+                if other_staff_cnt >= limits["max_staff"]:
+                    return json_resp(403, {
+                        "ok": False,
+                        "code": "MAX_LOGGED_IN_USERS_REACHED",
+                        "message": f"Target store has reached its maximum logged-in staff ({limits['max_staff']}) for {limits['plan_name']}.",
+                    })
+
+            if sid_claim:
+                db.execute("UPDATE active_sessions SET shop_id = ?, last_seen_at = ? WHERE session_id = ?", (int(shop["id"]), utc_now_iso(), sid_claim))
 
             customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
             orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
@@ -1128,19 +1392,25 @@ def handle_http_request(
             } for r in orders_raw]
             payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
+            staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), limits["max_staff"]) if live_role == "owner" else ([], [])
             linked_stores, all_summary = build_linked_stores_performance(db, accessible)
 
         new_tok = create_token({
             "scope": "shop_user",
             "shop_id": int(shop["id"]),
-            "user_id": int(claims.get("user_id") or 1),
-            "mobile": str(claims.get("mobile") or ""),
-            "role": str(claims.get("role") or "owner"),
+            "user_id": int(u_live["id"]),
+            "mobile": str(u_live["mobile"] or ""),
+            "role": live_role,
+            "sid": sid_claim,
         })
         return json_resp(200, {
             "ok": True,
             "token": new_tok,
-            "shop": serialize_shop_payload(shop),
+            "shop": serialize_shop_payload(shop, limits["max_staff"]),
+            "plan_limits": limits,
+            "staff_members": staff_list,
+            "active_sessions": sess_list,
+            "current_user_permissions": live_perms,
             "customers": customers,
             "orders": orders,
             "payments": payments,
@@ -1149,6 +1419,127 @@ def handle_http_request(
             "all_stores_summary": all_summary,
         })
 
+    # ---------------- OWNER STAFF SEAT & GRANULAR VIEW PERMISSIONS MANAGEMENT ----------------
+    if path.startswith("/api/v1/owner/"):
+        claims = verify_token(extract_bearer(headers))
+        if not claims or claims.get("scope") != "shop_user" or str(claims.get("role") or "").lower() != "owner":
+            return json_resp(403, {"ok": False, "code": "OWNER_ONLY", "message": "Only the Store Owner can manage staff accounts and permissions."})
+
+        req_shop_id = int(body.get("shop_id") or claims.get("shop_id") or 0)
+        with db_session() as db:
+            accessible = get_accessible_shops(
+                db,
+                str(claims.get("mobile") or ""),
+                "owner",
+                int(claims.get("shop_id") or 0),
+                int(claims.get("user_id") or 0),
+            )
+            shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None)
+            if not shop:
+                return json_resp(403, {"ok": False, "message": "Store not accessible under your Owner account."})
+            limits = get_shop_plan_limits(db, shop)
+            max_staff = limits["max_staff"]
+
+            if method == "POST" and path == "/api/v1/owner/staff/save":
+                staff_id = int(body.get("staff_id") or 0)
+                s_name = (body.get("name") or "").strip()
+                s_mobile = clean_display_phone(body.get("mobile") or "")
+                s_pass = (body.get("password") or "").strip()
+                s_role = (body.get("role") or "staff").strip().lower()
+                if s_role not in ("staff", "cashier", "manager"):
+                    s_role = "staff"
+                s_active = 1 if body.get("is_active", True) else 0
+                raw_perms = body.get("permissions") or {}
+                perms_clean = {k: bool(raw_perms.get(k, dv)) for k, dv in DEFAULT_STAFF_PERMISSIONS.items()}
+                if not any(perms_clean[vk] for vk in ("dashboard", "billing", "orders", "customers", "reports", "settings")):
+                    perms_clean["orders"] = True
+                perms_json_str = json.dumps(perms_clean)
+
+                if not s_name or not s_mobile:
+                    return json_resp(422, {"ok": False, "message": "Staff full name and mobile number are required."})
+                if not staff_id and len(s_pass) < 4:
+                    return json_resp(422, {"ok": False, "message": "Staff PIN / password must be at least 4 characters."})
+                if s_pass and len(s_pass) < 4:
+                    return json_resp(422, {"ok": False, "message": "Staff PIN / password must be at least 4 characters."})
+
+                # Prevent colliding with an Owner mobile on this store
+                owner_vars = mobile_variants(shop.get("owner_mobile") or shop["phone"])
+                if s_mobile in owner_vars:
+                    return json_resp(422, {"ok": False, "message": "Staff mobile number must be different from the Store Owner's login mobile."})
+
+                # Strictly enforce subscribed plan's max_staff active seat limit
+                if s_active == 1:
+                    other_active_cnt = int((db.fetchone(
+                        "SELECT COUNT(*) AS c FROM shop_users WHERE shop_id = ? AND role != 'owner' AND is_active = 1 AND id != ?",
+                        (shop["id"], staff_id),
+                    ) or {}).get("c") or 0)
+                    if other_active_cnt >= max_staff:
+                        return json_resp(403, {
+                            "ok": False,
+                            "code": "SEAT_LIMIT_REACHED",
+                            "message": f"Plan limit reached: Your {limits['plan_name']} allows 1 Owner + {max_staff} Staff. Deactivate an existing staff account or upgrade your plan.",
+                        })
+
+                dup = db.fetchone(
+                    "SELECT id, role FROM shop_users WHERE shop_id = ? AND mobile = ? AND id != ?",
+                    (shop["id"], s_mobile, staff_id),
+                )
+                if dup:
+                    return json_resp(422, {"ok": False, "message": "A user with this mobile number already exists in this store."})
+
+                now = utc_now_iso()
+                if staff_id > 0:
+                    existing_st = db.fetchone("SELECT * FROM shop_users WHERE id = ? AND shop_id = ? AND role != 'owner'", (staff_id, shop["id"]))
+                    if not existing_st:
+                        return json_resp(404, {"ok": False, "message": "Staff account not found."})
+                    pw_hash = hash_password(s_pass) if s_pass else existing_st["password_hash"]
+                    db.execute(
+                        "UPDATE shop_users SET name = ?, mobile = ?, password_hash = ?, role = ?, is_active = ?, permissions_json = ? WHERE id = ? AND shop_id = ?",
+                        (s_name, s_mobile, pw_hash, s_role, s_active, perms_json_str, staff_id, shop["id"]),
+                    )
+                    if s_active == 0:
+                        db.execute("DELETE FROM active_sessions WHERE user_id = ?", (staff_id,))
+                    db.execute(
+                        "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'shop_owner', 'staff.updated', ?, ?)",
+                        (shop["id"], f"{s_name} ({s_mobile}) active={bool(s_active)}", now),
+                    )
+                else:
+                    db.execute(
+                        """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, permissions_json, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (shop["id"], s_name, s_mobile, hash_password(s_pass), s_role, s_active, perms_json_str, now),
+                    )
+                    db.execute(
+                        "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'shop_owner', 'staff.created', ?, ?)",
+                        (shop["id"], f"{s_name} ({s_mobile})", now),
+                    )
+
+                staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), max_staff)
+                return json_resp(200, {"ok": True, "plan_limits": limits, "staff_members": staff_list, "active_sessions": sess_list})
+
+            if method == "POST" and path == "/api/v1/owner/staff/delete":
+                staff_id = int(body.get("staff_id") or 0)
+                st_row = db.fetchone("SELECT * FROM shop_users WHERE id = ? AND shop_id = ? AND role != 'owner'", (staff_id, shop["id"]))
+                if not st_row:
+                    return json_resp(404, {"ok": False, "message": "Staff account not found."})
+                db.execute("DELETE FROM active_sessions WHERE user_id = ?", (staff_id,))
+                db.execute("DELETE FROM shop_users WHERE id = ? AND shop_id = ? AND role != 'owner'", (staff_id, shop["id"]))
+                db.execute(
+                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'shop_owner', 'staff.deleted', ?, ?)",
+                    (shop["id"], f"Deleted staff {st_row['name']} ({st_row['mobile']})", utc_now_iso()),
+                )
+                staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), max_staff)
+                return json_resp(200, {"ok": True, "plan_limits": limits, "staff_members": staff_list, "active_sessions": sess_list})
+
+            if method == "POST" and path == "/api/v1/owner/sessions/revoke":
+                target_sid = (body.get("session_id") or "").strip()
+                if target_sid:
+                    db.execute("DELETE FROM active_sessions WHERE session_id = ? AND shop_id = ?", (target_sid, shop["id"]))
+                staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), max_staff)
+                return json_resp(200, {"ok": True, "plan_limits": limits, "staff_members": staff_list, "active_sessions": sess_list})
+
+        return json_resp(404, {"ok": False, "message": "Owner endpoint not found."})
+
     # ---------------- TWO-WAY OFFLINE / ONLINE CLOUD SYNC ----------------
     if method == "GET" and path == "/api/v1/sync/pull":
         claims = verify_token(extract_bearer(headers))
@@ -1156,20 +1547,60 @@ def handle_http_request(
         user_mob_hint = (qs.get("user_mobile") or [""])[0]
         req_shop_id = int((qs.get("shop_id") or ["0"])[0] or 0)
         with db_session() as db:
+            prune_expired_sessions(db)
             accessible: list[dict[str, Any]] = []
+            live_perms: dict[str, bool] = dict(OWNER_PERMISSIONS)
+            is_owner_pull = True
             if claims and claims.get("scope") == "shop_user":
-                accessible = get_accessible_shops(
-                    db,
-                    str(claims.get("mobile") or user_mob_hint or ""),
-                    str(claims.get("role") or "owner"),
-                    int(claims.get("shop_id") or 0),
-                    int(claims.get("user_id") or 0),
-                )
-                shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
-                if not shop:
-                    shop = next((s for s in accessible if int(s["id"]) == int(claims["shop_id"])), None)
-                if not shop and accessible:
-                    shop = accessible[0]
+                uid_claim = int(claims.get("user_id") or 0)
+                sid_claim = str(claims.get("sid") or "")
+                u_live = db.fetchone("SELECT * FROM shop_users WHERE id = ? AND is_active = 1", (uid_claim,)) if uid_claim else None
+                if uid_claim and not u_live:
+                    return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Your account was deactivated or removed by the Store Owner."})
+                if sid_claim:
+                    sess = db.fetchone("SELECT * FROM active_sessions WHERE session_id = ?", (sid_claim,))
+                    if not sess:
+                        return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Signed out (session ended or active on another device)."})
+                    db.execute("UPDATE active_sessions SET last_seen_at = ? WHERE session_id = ?", (utc_now_iso(), sid_claim))
+
+                live_role = str((u_live or {}).get("role") or claims.get("role") or "owner").lower()
+                is_owner_pull = live_role == "owner"
+                live_perms = parse_user_permissions(u_live) if u_live else dict(OWNER_PERMISSIONS)
+
+                if is_owner_pull:
+                    accessible = get_accessible_shops(
+                        db,
+                        str(claims.get("mobile") or user_mob_hint or ""),
+                        "owner",
+                        int(claims.get("shop_id") or 0),
+                        uid_claim,
+                    )
+                    shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
+                    if not shop:
+                        shop = next((s for s in accessible if int(s["id"]) == int(claims["shop_id"])), None)
+                    if not shop and accessible:
+                        shop = accessible[0]
+                else:
+                    assigned_sid = int((u_live or {}).get("shop_id") or claims.get("shop_id") or 0)
+                    base_shop = db.fetchone("SELECT * FROM shops WHERE id = ? AND is_active = 1", (assigned_sid,))
+                    if not base_shop:
+                        return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "Shop account suspended."})
+                    base_limits = get_shop_plan_limits(db, base_shop)
+                    eligible_ids = get_eligible_staff_ids_for_shop(db, assigned_sid, base_limits["max_staff"])
+                    if u_live and int(u_live["id"]) not in eligible_ids:
+                        if sid_claim:
+                            db.execute("DELETE FROM active_sessions WHERE session_id = ?", (sid_claim,))
+                        return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Plan staff seat limit exceeded. Contact your Store Owner."})
+                    if live_perms.get("store_switch"):
+                        owner_mob_ref = clean_display_phone(base_shop.get("owner_mobile") or base_shop["phone"])
+                        accessible = get_accessible_shops(db, owner_mob_ref, "owner", assigned_sid)
+                        shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
+                        if not shop:
+                            shop = next((s for s in accessible if int(s["id"]) == int(claims.get("shop_id") or assigned_sid)), base_shop)
+                    else:
+                        shop = resolve_shop_subscription_status(db, base_shop)
+                        accessible = [shop]
+
                 if not shop:
                     return json_resp(403, {"ok": False, "code": "SHOP_DELETED", "message": "This store has been removed by the Administrator."})
             else:
@@ -1236,6 +1667,8 @@ def handle_http_request(
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
             rel = get_current_app_release(db)
+            limits = get_shop_plan_limits(db, shop)
+            staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), limits["max_staff"]) if is_owner_pull else ([], [])
             linked_stores, all_summary = build_linked_stores_performance(db, accessible)
 
         vcode = int(rel["version_code"])
@@ -1250,7 +1683,11 @@ def handle_http_request(
                 "download_path": f"/download-apk?v={vcode}",
             },
             "plans": plans,
-            "shop": serialize_shop_payload(shop),
+            "shop": serialize_shop_payload(shop, limits["max_staff"]),
+            "plan_limits": limits,
+            "current_user_permissions": live_perms,
+            "staff_members": staff_list,
+            "active_sessions": sess_list,
             "linked_stores": linked_stores,
             "all_stores_summary": all_summary,
             "customers": customers,
@@ -1269,11 +1706,23 @@ def handle_http_request(
 
         with db_session() as db:
             if claims and claims.get("scope") == "shop_user":
+                uid_claim = int(claims.get("user_id") or 0)
+                sid_claim = str(claims.get("sid") or "")
+                if uid_claim:
+                    u_live = db.fetchone("SELECT * FROM shop_users WHERE id = ? AND is_active = 1", (uid_claim,))
+                    if not u_live:
+                        return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Account deactivated."})
+                if sid_claim:
+                    sess = db.fetchone("SELECT * FROM active_sessions WHERE session_id = ?", (sid_claim,))
+                    if not sess:
+                        return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Session revoked."})
+                    db.execute("UPDATE active_sessions SET last_seen_at = ? WHERE session_id = ?", (utc_now_iso(), sid_claim))
                 accessible = get_accessible_shops(
                     db,
                     str(claims.get("mobile") or ""),
                     str(claims.get("role") or "owner"),
                     int(claims.get("shop_id") or 0),
+                    uid_claim,
                 )
                 shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
                 if not shop:
@@ -1463,11 +1912,15 @@ def handle_http_request(
 
                 enriched_by_id: dict[int, dict[str, Any]] = {}
                 first_by_owner: dict[str, int] = {}
+                prune_expired_sessions(db)
+                plan_max_by_code = {p["code"]: int(p["max_employees"]) for p in db.fetchall("SELECT code, max_employees FROM plans")}
                 for s in raw_shops:
                     s = resolve_shop_subscription_status(db, s)
                     sid = int(s["id"])
                     ord_cnt = db.fetchone("SELECT COUNT(*) as c FROM orders WHERE shop_id = ?", (sid,))["c"]  # type: ignore[index]
                     sales_sum = db.fetchone("SELECT COALESCE(SUM(total_amount), 0) as v FROM orders WHERE shop_id = ?", (sid,))["v"]  # type: ignore[index]
+                    staff_cnt = db.fetchone("SELECT COUNT(*) as c FROM shop_users WHERE shop_id = ? AND role != 'owner' AND is_active = 1", (sid,))["c"]  # type: ignore[index]
+                    sess_cnt = db.fetchone("SELECT COUNT(*) as c FROM active_sessions WHERE shop_id = ?", (sid,))["c"]  # type: ignore[index]
                     d = dict(s)
                     d.pop("wa_access_token", None)
                     d.pop("sms_api_key", None)
@@ -1477,6 +1930,9 @@ def handle_http_request(
                     d["owner_store_count"] = owner_counts.get(om, 1)
                     d["orders_count"] = int(ord_cnt)
                     d["aggregate_sales"] = round(float(sales_sum), 2)
+                    d["active_staff_count"] = int(staff_cnt)
+                    d["max_staff"] = plan_max_by_code.get(s["plan_code"], 2)
+                    d["active_logins_count"] = int(sess_cnt)
                     if om not in first_by_owner:
                         first_by_owner[om] = sid
                     enriched_by_id[sid] = d
@@ -1732,6 +2188,7 @@ def handle_http_request(
                     "sync_ops",
                     "support_tickets",
                     "subscription_payments",
+                    "active_sessions",
                     "shop_users",
                 ):
                     db.execute(f"DELETE FROM {child_table} WHERE shop_id = ?", (shop_id,))
@@ -2286,6 +2743,7 @@ function renderRoot() {
                   <td>
                     <span class="badge ${s.subscription_status==='active'?'bg-green':(s.subscription_status==='expired_readonly'?'bg-amber':'bg-blue')}">${s.plan_code.toUpperCase()} · ${s.subscription_status.toUpperCase()}</span>
                     ${!s.is_active ? '<span class="badge bg-rose">SUSPENDED</span>' : ''}
+                    <div style="font-size:11px;color:#475569;margin-top:5px;font-weight:600">👥 Staff: <b>${s.active_staff_count || 0}/${s.max_staff || 2}</b> · Logins: <b>${s.active_logins_count || 0}/${1 + (s.max_staff || 2)}</b></div>
                   </td>
                   <td>${s.expires_at}</td>
                   <td><b>${s.orders_count}</b> (₱${Number(s.aggregate_sales).toFixed(2)})</td>
