@@ -1,6 +1,6 @@
 {
-    "version_code":  11,
-    "version_name":  "1.0.11",
-    "release_notes":  "Added Dedicated Staff Sign-In, strict plan-based Staff \u0026 Login limits (1 Owner + max plan staff), and Owner-controlled locks for Store Switching, Reports, and all app views.",
+    "version_code":  12,
+    "version_name":  "1.0.12",
+    "release_notes":  "Added Free Automatic Background SIM SMS (₱0 API fee via phone Unli-Text SIM on Order Saved \u0026 Ready for Collection) + camera-scannable Live QR Web Order Tracker.",
     "force_update":  false
 }

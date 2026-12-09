@@ -1,14 +1,19 @@
 package com.jbtechnologies.jblaundry;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.app.ProgressDialog;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
@@ -29,6 +34,7 @@ import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.telephony.SmsManager;
 import android.util.Base64;
 import android.view.View;
 import android.view.Window;
@@ -50,14 +56,32 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private static final String CLOUD_ORIGIN = "https://jb-laundry-cloud.onrender.com";
+    private static final int REQ_SEND_SMS_PERMISSION = 4102;
+
+    private static class PendingSmsItem {
+        final String reqId;
+        final String phone;
+        final String message;
+
+        PendingSmsItem(String reqId, String phone, String message) {
+            this.reqId = reqId;
+            this.phone = phone;
+            this.message = message;
+        }
+    }
+
     private WebView webView;
     private LocalSqliteStore sqliteStore;
     private ConnectivityManager.NetworkCallback networkCallback;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ConcurrentLinkedQueue<PendingSmsItem> pendingSmsQueue = new ConcurrentLinkedQueue<>();
     private volatile boolean pageLoaded = false;
     private volatile boolean activityVisible = false;
     private volatile boolean otaCheckInFlight = false;
@@ -170,6 +194,176 @@ public class MainActivity extends Activity {
 
         triggerNativeOtaCheck(false);
         notifyJsNetworkOnline();
+    }
+
+    private void notifyJsSmsResult(final String reqId, final boolean ok, final boolean fallbackOpened, final String statusLabel, final String errorMsg) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null || !pageLoaded) return;
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("reqId", reqId == null ? "" : reqId);
+                    obj.put("ok", ok);
+                    obj.put("fallbackOpened", fallbackOpened);
+                    obj.put("status", statusLabel == null ? "" : statusLabel);
+                    obj.put("error", errorMsg == null ? "" : errorMsg);
+                    String quoted = JSONObject.quote(obj.toString());
+                    webView.evaluateJavascript("window.__onNativeSmsResult && window.__onNativeSmsResult(" + quoted + ")", null);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    private void notifyJsSmsPermissionChanged(final boolean granted) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null && pageLoaded) {
+                    webView.evaluateJavascript("window.__onNativeSmsPermission && window.__onNativeSmsPermission(" + (granted ? "true" : "false") + ")", null);
+                }
+            }
+        });
+    }
+
+    private void openSmsComposerInternal(final String cleanPhone, final String message) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_SENDTO);
+                    intent.setData(Uri.parse("smsto:" + cleanPhone));
+                    intent.putExtra("sms_body", message == null ? "" : message);
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Unable to open SMS Messages app.", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private void dispatchDirectSimSms(final String reqId, final String cleanPhone, final String message) {
+        try {
+            SmsManager smsManager = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                smsManager = getSystemService(SmsManager.class);
+            }
+            if (smsManager == null) {
+                smsManager = SmsManager.getDefault();
+            }
+            if (smsManager == null) {
+                notifyJsSmsResult(reqId, false, false, "no_sim_manager", "No SIM SMS service available on this device.");
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(MainActivity.this, "No active SIM card detected for automatic SMS.", Toast.LENGTH_LONG).show();
+                    }
+                });
+                return;
+            }
+
+            final String safeMsg = (message == null || message.isEmpty()) ? "LaundryExpress POS Notification" : message;
+            final ArrayList<String> parts = smsManager.divideMessage(safeMsg);
+            final String actionName = getPackageName() + ".SMS_SENT_" + System.currentTimeMillis() + "_" + Math.abs(cleanPhone.hashCode());
+            final AtomicBoolean finished = new AtomicBoolean(false);
+
+            final BroadcastReceiver sentReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (!finished.compareAndSet(false, true)) return;
+                    try {
+                        unregisterReceiver(this);
+                    } catch (Exception ignored) {
+                    }
+                    int rc = getResultCode();
+                    if (rc == Activity.RESULT_OK) {
+                        notifyJsSmsResult(reqId, true, false, "sent_via_sim", "");
+                        Toast.makeText(MainActivity.this, "Auto-SMS sent via SIM to " + cleanPhone, Toast.LENGTH_SHORT).show();
+                    } else {
+                        String reason = "SIM radio could not send SMS (check SIM signal or Unli-Text load).";
+                        notifyJsSmsResult(reqId, false, false, "sim_failed", reason);
+                        Toast.makeText(MainActivity.this, reason, Toast.LENGTH_LONG).show();
+                    }
+                }
+            };
+
+            IntentFilter filter = new IntentFilter(actionName);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(sentReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(sentReceiver, filter);
+            }
+
+            // Safety cleanup after 15 seconds if carrier radio never broadcasts callback
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (finished.compareAndSet(false, true)) {
+                        try {
+                            unregisterReceiver(sentReceiver);
+                        } catch (Exception ignored) {
+                        }
+                        notifyJsSmsResult(reqId, true, false, "submitted_sim", "");
+                    }
+                }
+            }, 15000);
+
+            int pFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                pFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+
+            if (parts != null && parts.size() > 1) {
+                ArrayList<PendingIntent> sentIntents = new ArrayList<>();
+                for (int i = 0; i < parts.size(); i++) {
+                    Intent si = new Intent(actionName);
+                    si.setPackage(getPackageName());
+                    sentIntents.add(PendingIntent.getBroadcast(this, i, si, pFlags));
+                }
+                smsManager.sendMultipartTextMessage(cleanPhone, null, parts, sentIntents, null);
+            } else {
+                Intent si = new Intent(actionName);
+                si.setPackage(getPackageName());
+                PendingIntent pi = PendingIntent.getBroadcast(this, 0, si, pFlags);
+                smsManager.sendTextMessage(cleanPhone, null, safeMsg, pi, null);
+            }
+        } catch (final Exception e) {
+            notifyJsSmsResult(reqId, false, false, "sim_exception", e.getMessage());
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(MainActivity.this, "Auto-SMS error: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_SEND_SMS_PERMISSION) {
+            boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            notifyJsSmsPermissionChanged(granted);
+            if (granted) {
+                Toast.makeText(this, "Free Background SIM Auto-SMS enabled!", Toast.LENGTH_SHORT).show();
+                PendingSmsItem item;
+                while ((item = pendingSmsQueue.poll()) != null) {
+                    dispatchDirectSimSms(item.reqId, item.phone, item.message);
+                }
+            } else {
+                Toast.makeText(this, "Auto-SMS permission denied — opening SMS app instead.", Toast.LENGTH_LONG).show();
+                PendingSmsItem item;
+                boolean openedFirst = false;
+                while ((item = pendingSmsQueue.poll()) != null) {
+                    if (!openedFirst) {
+                        openSmsComposerInternal(item.phone, item.message);
+                        openedFirst = true;
+                    }
+                    notifyJsSmsResult(item.reqId, false, true, "opened_composer_fallback", "SMS permission not granted");
+                }
+            }
+        }
     }
 
     @Override
@@ -709,16 +903,70 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void openSms(String phoneNumber, String message) {
+        public boolean canSendDirectSimSms() {
             try {
-                String cleanPhone = phoneNumber == null ? "" : phoneNumber.replaceAll("[^0-9+]", "");
-                Intent intent = new Intent(Intent.ACTION_SENDTO);
-                intent.setData(Uri.parse("smsto:" + cleanPhone));
-                intent.putExtra("sms_body", message == null ? "" : message);
-                startActivity(intent);
+                return getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY);
             } catch (Exception e) {
-                Toast.makeText(MainActivity.this, "Unable to open SMS Messages app.", Toast.LENGTH_SHORT).show();
+                return false;
             }
+        }
+
+        @JavascriptInterface
+        public boolean hasSimSmsPermission() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                return checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
+            }
+            return true;
+        }
+
+        @JavascriptInterface
+        public void requestSimSmsPermission() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            requestPermissions(new String[]{Manifest.permission.SEND_SMS}, REQ_SEND_SMS_PERMISSION);
+                        }
+                    });
+                } else {
+                    notifyJsSmsPermissionChanged(true);
+                    showToast("Free Background SIM Auto-SMS is already enabled!");
+                }
+            } else {
+                notifyJsSmsPermissionChanged(true);
+            }
+        }
+
+        @JavascriptInterface
+        public void sendAutoSimSms(final String reqId, final String phoneNumber, final String message) {
+            final String cleanPhone = phoneNumber == null ? "" : phoneNumber.replaceAll("[^0-9+]", "");
+            if (cleanPhone.isEmpty()) {
+                notifyJsSmsResult(reqId, false, false, "missing_phone", "Missing customer mobile number.");
+                return;
+            }
+            if (!canSendDirectSimSms()) {
+                openSmsComposerInternal(cleanPhone, message);
+                notifyJsSmsResult(reqId, false, true, "no_telephony_fallback", "Device has no SIM slot — opened SMS composer.");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                pendingSmsQueue.add(new PendingSmsItem(reqId, cleanPhone, message));
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        requestPermissions(new String[]{Manifest.permission.SEND_SMS}, REQ_SEND_SMS_PERMISSION);
+                    }
+                });
+                return;
+            }
+            dispatchDirectSimSms(reqId, cleanPhone, message);
+        }
+
+        @JavascriptInterface
+        public void openSms(String phoneNumber, String message) {
+            String cleanPhone = phoneNumber == null ? "" : phoneNumber.replaceAll("[^0-9+]", "");
+            openSmsComposerInternal(cleanPhone, message);
         }
 
         @JavascriptInterface

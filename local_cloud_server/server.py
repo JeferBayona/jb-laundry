@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html as html_lib
 import json
 import os
 import secrets
@@ -33,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 try:
     import psycopg
@@ -904,6 +905,191 @@ def ensure_or_create_shop(
     return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
 
 
+def mask_public_mobile(mob: str) -> str:
+    s = (mob or "").strip()
+    if len(s) <= 5:
+        return "***" if s else ""
+    return s[:4] + ("*" * max(3, len(s) - 7)) + s[-3:]
+
+
+def render_public_order_tracker_html(
+    shop: dict[str, Any] | None,
+    order: dict[str, Any] | None,
+    req_shop_id: int,
+    req_order_no: str,
+) -> str:
+    esc = html_lib.escape
+    shop_title = esc((shop.get("app_label") or shop.get("name") or "LaundryExpress POS") if shop else "LaundryExpress POS")
+    shop_phone = clean_display_phone(shop["phone"]) if shop and shop.get("phone") else ""
+    clean_tel = "".join(ch for ch in shop_phone if ch.isdigit() or ch == "+")
+
+    stages_meta = [
+        ("received", "Received", "📥"),
+        ("processing", "Processing", "🧺"),
+        ("washing", "Washing", "🫧"),
+        ("ironing", "Ironing & Folding", "♨️"),
+        ("ready", "Ready for Collection", "✅"),
+        ("delivered", "Delivered / Claimed", "🎉"),
+    ]
+
+    if not order:
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="refresh" content="20">
+<title>Track Order {esc(req_order_no)} — {shop_title}</title>
+<style>
+  body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#F8FAFC; color:#0F172A; padding:18px; }}
+  .box {{ max-width:480px; margin:16px auto; background:#fff; border:1px solid #E2E8F0; border-radius:18px; padding:22px; box-shadow:0 6px 20px rgba(15,23,42,0.06); }}
+  .pill {{ display:inline-block; background:#E0F2FE; color:#0369A1; font-size:11px; font-weight:800; padding:4px 10px; border-radius:999px; }}
+  .btn {{ display:inline-block; text-decoration:none; text-align:center; width:100%; box-sizing:border-box; margin-top:12px; padding:12px 16px; border-radius:12px; font-weight:800; background:#0284C7; color:#fff; }}
+</style>
+</head>
+<body>
+  <div class="box">
+    <span class="pill">FREE LIVE ORDER TRACKER</span>
+    <h1 style="margin:10px 0 4px;font-size:22px">{shop_title}</h1>
+    <div style="font-size:14px;color:#64748B;margin-bottom:14px">Order No: <b>{esc(req_order_no or 'N/A')}</b></div>
+    <div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;padding:13px;border-radius:12px;font-size:13px;line-height:1.45">
+      <b>⏳ Waiting for Store Cloud Sync...</b><br>
+      Your order receipt was created at the store. Live stage updates will appear here automatically as soon as the store device syncs online (this page auto-refreshes every 20 seconds).
+    </div>
+    <a class="btn" href="">🔄 Refresh Order Status</a>
+  </div>
+</body>
+</html>"""
+
+    cur_stage = str(order.get("stage") or "received").lower()
+    cur_rank = STAGE_RANK.get(cur_stage, 1)
+    try:
+        items = json.loads(order.get("items_json") or "[]")
+    except Exception:
+        items = []
+
+    is_ready = cur_stage == "ready"
+    is_delivered = cur_stage == "delivered"
+    banner_bg = "#DCFCE7" if (is_ready or is_delivered) else "#E0F2FE"
+    banner_fg = "#166534" if (is_ready or is_delivered) else "#0369A1"
+    cur_label = next((lbl for code, lbl, _ in stages_meta if code == cur_stage), cur_stage.capitalize())
+    banner_msg = (
+        "🎉 Good news! Your laundry is READY FOR COLLECTION at the shop."
+        if is_ready
+        else ("✅ This laundry order has been claimed / delivered. Thank you!" if is_delivered else f"Current Laundry Status: {cur_label}")
+    )
+
+    steps_html = ""
+    for code, lbl, ico in stages_meta:
+        r = STAGE_RANK.get(code, 1)
+        done = r < cur_rank or is_delivered
+        active = (code == cur_stage) and not is_delivered
+        dot_bg = "#16A34A" if (done or (active and is_ready)) else ("#0284C7" if active else "#E2E8F0")
+        txt_col = "#0F172A" if (done or active) else "#94A3B8"
+        badge = "✓ Done" if done else ("● Current Stage" if active else "Pending")
+        steps_html += (
+            f'<div style="display:flex;align-items:center;justify-content:space-between;padding:9px 11px;border-radius:11px;margin-bottom:6px;'
+            f'background:{"#F0F9FF;border:1.5px solid #0284C7" if active else ("#F0FDF4" if done else "#F8FAFC")}">'
+            f'<div style="display:flex;align-items:center;gap:10px">'
+            f'<span style="width:26px;height:26px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;background:{dot_bg};color:#fff;font-size:13px;font-weight:800">{ico}</span>'
+            f'<span style="font-weight:{"800" if active else "700"};font-size:14px;color:{txt_col}">{esc(lbl)}</span>'
+            f'</div>'
+            f'<span style="font-size:11px;font-weight:800;color:{"#0284C7" if active else ("#16A34A" if done else "#94A3B8")}">{badge}</span>'
+            f'</div>'
+        )
+
+    items_html = ""
+    for it in items:
+        iname = esc(str(it.get("name") or "Laundry Item"))
+        isvc = esc(str(it.get("svc") or ""))
+        iqty = it.get("qty", 1)
+        iunit = "kg" if it.get("unit") == "per_kg" else "pc"
+        ilt = float(it.get("lineTotal", float(iqty or 0) * float(it.get("rate", 0))))
+        items_html += (
+            f'<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed #E2E8F0;font-size:13px">'
+            f'<span><b>{iname}</b> ({iqty} {iunit}){" · " + isvc if isvc else ""}</span>'
+            f'<b>&#8369; {ilt:.2f}</b>'
+            f'</div>'
+        )
+
+    total_amt = float(order.get("total_amount") or 0)
+    paid_amt = float(order.get("amount_paid") or 0)
+    bal_amt = float(order.get("balance_due") or 0)
+    p_stat = esc(str(order.get("payment_status") or "unpaid").upper())
+    masked_mob = esc(mask_public_mobile(str(order.get("customer_mobile") or "")))
+    cust_name = esc(str(order.get("customer_name") or "Walk-in Customer"))
+    ord_date = esc(str(order.get("ordered_at") or "")[:16].replace("T", " "))
+    exp_date = esc(str(order.get("expected_date") or "")[:10])
+    upd_date = esc(str(order.get("updated_at") or "")[:16].replace("T", " "))
+
+    contact_btns = ""
+    if clean_tel:
+        sms_q = urlencode({"body": f"Hi {(shop.get('app_label') or shop.get('name')) if shop else ''}, checking order {order.get('order_number') or ''}"})
+        contact_btns = (
+            f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px">'
+            f'<a href="tel:{esc(clean_tel)}" style="text-decoration:none;text-align:center;padding:11px;border-radius:11px;font-weight:800;font-size:13px;background:#F1F5F9;color:#0F172A">📞 Call Shop</a>'
+            f'<a href="sms:{esc(clean_tel)}?{esc(sms_q)}" style="text-decoration:none;text-align:center;padding:11px;border-radius:11px;font-weight:800;font-size:13px;background:#F1F5F9;color:#0F172A">📩 SMS Shop</a>'
+            f'</div>'
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="refresh" content="20">
+<title>{esc(str(order.get('order_number') or ''))} — {shop_title} Live Tracker</title>
+<style>
+  body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#F8FAFC; color:#0F172A; padding:14px; }}
+  .wrap {{ max-width:480px; margin:8px auto 28px; }}
+  .card {{ background:#fff; border:1px solid #E2E8F0; border-radius:18px; padding:18px; margin-bottom:12px; box-shadow:0 4px 16px rgba(15,23,42,0.05); }}
+  .row-b {{ display:flex; align-items:center; justify-content:space-between; gap:8px; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="row-b">
+        <span style="font-size:11px;font-weight:800;color:#0284C7;letter-spacing:0.6px">LAUNDRYEXPRESS LIVE ORDER TRACKER</span>
+        <span style="font-size:11px;color:#64748B">Auto-updates 20s</span>
+      </div>
+      <h1 style="margin:6px 0 2px;font-size:22px">{shop_title}</h1>
+      {f'<div style="font-size:12px;color:#64748B">Shop Contact: {esc(shop_phone)}</div>' if shop_phone else ''}
+      <div style="background:{banner_bg};color:{banner_fg};padding:12px 14px;border-radius:13px;font-weight:800;font-size:14px;margin-top:12px">
+        {esc(banner_msg)}
+      </div>
+      <div style="margin-top:14px">
+        {steps_html}
+      </div>
+      <a href="" style="display:block;text-decoration:none;text-align:center;padding:11px;border-radius:12px;font-weight:800;font-size:13px;background:#0284C7;color:#fff;margin-top:10px">🔄 Refresh Live Status</a>
+      {contact_btns}
+    </div>
+
+    <div class="card">
+      <div class="row-b" style="margin-bottom:8px">
+        <strong style="font-size:16px">Digital Receipt — {esc(str(order.get('order_number') or ''))}</strong>
+        <span style="font-size:11px;font-weight:800;padding:3px 9px;border-radius:999px;background:{"#DCFCE7;color:#166534" if bal_amt <= 0.001 else "#FFF1F2;color:#E11D48"}">{p_stat}</span>
+      </div>
+      <div style="font-size:12px;color:#64748B;line-height:1.6;margin-bottom:10px">
+        Customer: <b style="color:#0F172A">{cust_name}</b> {f'({masked_mob})' if masked_mob else ''}<br>
+        Invoice: <b>{esc(str(order.get('invoice_number') or ''))}</b><br>
+        Received: {ord_date} · Expected Ready: <b style="color:#0F172A">{exp_date}</b><br>
+        Last Updated: {upd_date} UTC
+      </div>
+      <div style="border-top:1px solid #E2E8F0;padding-top:8px">
+        {items_html or '<div style="font-size:12px;color:#64748B">Standard Laundry Load</div>'}
+      </div>
+      <div style="margin-top:10px;font-size:14px;line-height:1.7">
+        <div class="row-b"><span style="font-weight:800;font-size:16px">Total Amount</span><span style="font-weight:800;font-size:16px">&#8369; {total_amt:.2f}</span></div>
+        <div class="row-b"><span>Amount Paid</span><span style="color:#16A34A;font-weight:700">&#8369; {paid_amt:.2f}</span></div>
+        <div class="row-b"><span style="font-weight:800">Balance Due</span><span style="font-weight:800;color:{"#E11D48" if bal_amt > 0.001 else "#16A34A"}">&#8369; {bal_amt:.2f}</span></div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+
 def dispatch_sms_notification(shop: dict[str, Any], mobile: str, message: str) -> tuple[str, str]:
     api_key = (shop.get("sms_api_key") or os.environ.get("SEMAPHORE_API_KEY") or "").strip()
     digits = "".join(ch for ch in mobile if ch.isdigit())
@@ -1062,6 +1248,63 @@ def handle_http_request(
         if APK_ASSET_HTML.exists():
             return html_resp(200, APK_ASSET_HTML.read_text(encoding="utf-8"))
         return html_resp(404, "<h1>POS UI asset not found</h1>")
+
+    if method == "GET" and (path == "/track" or path.startswith("/t/") or path == "/api/v1/public/track"):
+        req_shop_id = 0
+        req_order_no = ""
+        if path.startswith("/t/"):
+            segs = [seg for seg in path.split("/") if seg]
+            if len(segs) >= 3:
+                try:
+                    req_shop_id = int(segs[1])
+                except Exception:
+                    req_shop_id = 0
+                req_order_no = unquote(segs[2]).strip()
+            elif len(segs) == 2:
+                req_order_no = unquote(segs[1]).strip()
+        else:
+            try:
+                req_shop_id = int((qs.get("s") or qs.get("shop_id") or ["0"])[0] or 0)
+            except Exception:
+                req_shop_id = 0
+            req_order_no = ((qs.get("o") or qs.get("order") or [""])[0] or "").strip()
+
+        with db_session() as db:
+            shop_row = db.fetchone("SELECT * FROM shops WHERE id = ?", (req_shop_id,)) if req_shop_id > 0 else None
+            ord_row = None
+            if req_order_no:
+                if req_shop_id > 0:
+                    ord_row = db.fetchone(
+                        "SELECT * FROM orders WHERE shop_id = ? AND UPPER(order_number) = UPPER(?) ORDER BY updated_at DESC LIMIT 1",
+                        (req_shop_id, req_order_no),
+                    )
+                if not ord_row:
+                    ord_row = db.fetchone(
+                        "SELECT * FROM orders WHERE UPPER(order_number) = UPPER(?) ORDER BY updated_at DESC LIMIT 1",
+                        (req_order_no,),
+                    )
+                    if ord_row and not shop_row:
+                        shop_row = db.fetchone("SELECT * FROM shops WHERE id = ?", (ord_row["shop_id"],))
+
+        if path == "/api/v1/public/track" or ((qs.get("format") or [""])[0].lower() == "json"):
+            if not ord_row:
+                return json_resp(404, {"ok": False, "synced": False, "order_number": req_order_no})
+            return json_resp(200, {
+                "ok": True,
+                "synced": True,
+                "shop_name": (shop_row.get("app_label") or shop_row.get("name")) if shop_row else "LaundryExpress POS",
+                "order_number": ord_row["order_number"],
+                "invoice_number": ord_row["invoice_number"],
+                "stage": ord_row["stage"],
+                "total_amount": ord_row["total_amount"],
+                "amount_paid": ord_row["amount_paid"],
+                "balance_due": ord_row["balance_due"],
+                "payment_status": ord_row["payment_status"],
+                "expected_date": ord_row["expected_date"],
+                "updated_at": ord_row["updated_at"],
+            })
+
+        return html_resp(200, render_public_order_tracker_html(shop_row, ord_row, req_shop_id, req_order_no))
 
     if method == "GET" and path == "/download-apk":
         if FINAL_APK_PATH.exists():
@@ -1810,35 +2053,51 @@ def handle_http_request(
 
                     mob = (payload.get("customerMobile") or "").strip()
                     nchan = (payload.get("notifyChannel") or "sms").strip().lower()
-                    if mob and nchan in ("sms", "whatsapp"):
-                        msg = f"Dear Customer, Your laundry order {order_no} has been received at {shop['name']}. Total: PHP {payload.get('totalAmount')}."
-                        if nchan == "sms":
+                    sim_auto_sent = bool(payload.get("simAutoSmsSent"))
+                    if mob and nchan in ("sms", "sim_sms", "whatsapp"):
+                        track_url = f"https://jb-laundry-cloud.onrender.com/t/{shop['id']}/{order_no}"
+                        msg = f"Order {order_no} received at {shop.get('app_label') or shop['name']}. Total: PhP {float(payload.get('totalAmount') or 0):.2f}. Track live: {track_url}"
+                        if sim_auto_sent or nchan == "sim_sms":
+                            rec_chan, st, ext_id = ("sim_sms", "sent_via_sim", f"sim.free.{int(time.time())}")
+                        elif nchan == "sms":
+                            rec_chan = "sms"
                             st, ext_id = dispatch_sms_notification(shop, mob, msg)
                         else:
+                            rec_chan = "whatsapp"
                             st, ext_id = dispatch_whatsapp_notification(shop, mob, msg)
                         db.execute(
                             """INSERT INTO notifications (id, shop_id, order_number, mobile, channel, event_type, message, status, external_id, created_at)
                                VALUES (?, ?, ?, ?, ?, 'order_received', ?, ?, ?, ?)
                                ON CONFLICT (id) DO NOTHING""",
-                            (f"notif-rec-{eid}", shop["id"], order_no, mob, nchan, msg, st, ext_id, now),
+                            (f"notif-rec-{eid}", shop["id"], order_no, mob, rec_chan, msg, st, ext_id, now),
                         )
                     results.append({"operation_uuid": op_uuid, "status": "applied", "server_order_number": order_no})
 
                 elif etype == "status_update":
                     existing = db.fetchone("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop["id"], eid))
                     target_stage = payload.get("to_stage_code", "processing")
+                    sim_ready_sent = bool(payload.get("simAutoSmsSent"))
                     if existing:
                         if STAGE_RANK.get(target_stage, 0) >= STAGE_RANK.get(existing["stage"], 0):
                             db.execute("UPDATE orders SET stage = ?, updated_at = ? WHERE shop_id = ? AND id = ?", (target_stage, now, shop["id"], eid))
-                            if target_stage == "ready" and existing["customer_mobile"] and shop["whatsapp_enabled"]:
-                                msg = f"Dear Customer, Your laundry order {existing['order_number']} is READY for collection at {shop['name']}."
-                                st, ext_id = dispatch_whatsapp_notification(shop, existing["customer_mobile"], msg)
-                                db.execute(
-                                    """INSERT INTO notifications (id, shop_id, order_number, mobile, channel, event_type, message, status, external_id, created_at)
-                                       VALUES (?, ?, ?, ?, 'whatsapp', 'order_ready', ?, ?, ?, ?)
-                                       ON CONFLICT (id) DO NOTHING""",
-                                    (f"notif-rdy-{eid}-{int(time.time())}", shop["id"], existing["order_number"], existing["customer_mobile"], msg, st, ext_id, now),
-                                )
+                            if target_stage == "ready" and existing["customer_mobile"]:
+                                track_url = f"https://jb-laundry-cloud.onrender.com/t/{shop['id']}/{existing['order_number']}"
+                                msg = f"Good news! Your laundry order {existing['order_number']} is READY FOR COLLECTION at {shop.get('app_label') or shop['name']}. Track: {track_url}"
+                                if sim_ready_sent:
+                                    db.execute(
+                                        """INSERT INTO notifications (id, shop_id, order_number, mobile, channel, event_type, message, status, external_id, created_at)
+                                           VALUES (?, ?, ?, ?, 'sim_sms', 'order_ready', ?, 'sent_via_sim', ?, ?)
+                                           ON CONFLICT (id) DO NOTHING""",
+                                        (f"notif-rdy-sim-{eid}-{int(time.time())}", shop["id"], existing["order_number"], existing["customer_mobile"], msg, f"sim.free.{int(time.time())}", now),
+                                    )
+                                elif shop["whatsapp_enabled"]:
+                                    st, ext_id = dispatch_whatsapp_notification(shop, existing["customer_mobile"], msg)
+                                    db.execute(
+                                        """INSERT INTO notifications (id, shop_id, order_number, mobile, channel, event_type, message, status, external_id, created_at)
+                                           VALUES (?, ?, ?, ?, 'whatsapp', 'order_ready', ?, ?, ?, ?)
+                                           ON CONFLICT (id) DO NOTHING""",
+                                        (f"notif-rdy-{eid}-{int(time.time())}", shop["id"], existing["order_number"], existing["customer_mobile"], msg, st, ext_id, now),
+                                    )
                             results.append({"operation_uuid": op_uuid, "status": "applied"})
                         else:
                             results.append({"operation_uuid": op_uuid, "status": "conflict_resolved"})
