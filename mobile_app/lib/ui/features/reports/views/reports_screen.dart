@@ -253,11 +253,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
   Future<void> _exportCsv() async {
     final csv = StringBuffer()
       ..writeln(
-        'OrderNumber,InvoiceNumber,Date,Customer,Mobile,Stage,Total,Paid,BalanceDue,PaymentStatus',
+        'Order No.,Invoice No.,Date,Customer,Mobile No.,Total',
       );
     for (final o in _orders) {
       csv.writeln(
-        '${o.orderNumber},${o.invoiceNumber},${o.orderedAt.toIso8601String()},"${o.customerName}",${o.customerMobile ?? ""},${o.currentStageCode},${o.totalAmount},${o.amountPaid},${o.balanceDue},${o.paymentStatus}',
+        '${o.orderNumber},${o.invoiceNumber},${o.orderedAt.toIso8601String()},"${o.customerName}",${o.customerMobile ?? ""},${o.totalAmount}',
       );
     }
     await Share.share(

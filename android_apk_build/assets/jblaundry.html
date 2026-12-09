@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 9 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.9" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 10 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.10" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -1191,11 +1191,9 @@
       "Date",
       "Customer",
       "Mobile No.",
-      "Total",
-      "Balance",
-      "Payment Status"
+      "Total"
     ];
-    const colLetters = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    const colLetters = ["A", "B", "C", "D", "E", "F"];
 
     const strCell = (ref, text, styleIdx) =>
       '<c r="' + ref + '" s="' + styleIdx + '" t="inlineStr"><is><t xml:space="preserve">' + escapeXml(text) + '</t></is></c>';
@@ -1209,7 +1207,6 @@
     (ordersList || []).forEach((o, i) => {
       const r = i + 2;
       const cleanDate = String(o.orderedAt || "").slice(0, 16).replace("T", " ");
-      const statusText = String(o.paymentStatus || "unpaid").toUpperCase();
       rowsXml += '<row r="' + r + '">' +
         strCell("A" + r, o.orderNumber || "", 0) +
         strCell("B" + r, o.invoiceNumber || "", 0) +
@@ -1217,8 +1214,6 @@
         strCell("D" + r, o.customerName || "Walk-in Customer", 0) +
         strCell("E" + r, o.customerMobile || "", 0) +
         numCell("F" + r, o.totalAmount, 2) +
-        numCell("G" + r, o.balanceDue, 2) +
-        strCell("H" + r, statusText, 0) +
       '</row>';
     });
 
@@ -1226,7 +1221,7 @@
     const sheetXml =
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-        '<dimension ref="A1:H' + lastRow + '"/>' +
+        '<dimension ref="A1:F' + lastRow + '"/>' +
         '<cols>' +
           '<col min="1" max="1" width="16" customWidth="1"/>' +
           '<col min="2" max="2" width="18" customWidth="1"/>' +
@@ -1234,8 +1229,6 @@
           '<col min="4" max="4" width="26" customWidth="1"/>' +
           '<col min="5" max="5" width="18" customWidth="1"/>' +
           '<col min="6" max="6" width="15" customWidth="1"/>' +
-          '<col min="7" max="7" width="15" customWidth="1"/>' +
-          '<col min="8" max="8" width="18" customWidth="1"/>' +
         '</cols>' +
         '<sheetData>' + rowsXml + '</sheetData>' +
       '</worksheet>';
