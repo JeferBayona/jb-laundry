@@ -348,13 +348,17 @@ def init_db() -> None:
         # Backwards-compatible column migrations for both PostgreSQL and SQLite
         if IS_POSTGRES:
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS app_label TEXT")
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS owner_mobile TEXT")
         else:
             cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
             if "grace_ends_at" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN grace_ends_at TEXT NOT NULL DEFAULT '2027-01-15'")
             if "app_label" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN app_label TEXT")
+            if "owner_mobile" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN owner_mobile TEXT")
         db.execute("UPDATE shops SET app_label = name WHERE app_label IS NULL OR app_label = ''")
+        db.execute("UPDATE shops SET owner_mobile = phone WHERE owner_mobile IS NULL OR owner_mobile = ''")
 
         db.execute(
             """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
@@ -456,6 +460,183 @@ def resolve_shop_subscription_status(db: DbSession, shop: dict[str, Any]) -> dic
     return shop
 
 
+def clean_display_phone(phone_val: str) -> str:
+    return (phone_val or "").split("#", 1)[0].strip()
+
+
+def serialize_shop_payload(shop: dict[str, Any]) -> dict[str, Any]:
+    label = shop.get("app_label") or shop["name"]
+    disp_phone = clean_display_phone(shop["phone"])
+    return {
+        "id": int(shop["id"]),
+        "name": label,
+        "appLabel": label,
+        "phone": disp_phone,
+        "ownerMobile": shop.get("owner_mobile") or disp_phone,
+        "prefix": shop["prefix"],
+        "nextSeq": shop["next_seq"],
+        "currency": "PHP",
+        "decimals": 2,
+        "vatRate": shop["vat_rate"],
+        "subscriptionPlan": shop["plan_code"].capitalize(),
+        "subscriptionStatus": shop["subscription_status"],
+        "expiresAt": shop["expires_at"],
+        "graceEndsAt": shop["grace_ends_at"],
+    }
+
+
+def create_new_branch_shop(
+    db: DbSession,
+    owner_mobile: str,
+    shop_name: str,
+    owner_name: str = "Shop Owner",
+    prefix: str = "JB",
+    plan_code: str = "starter",
+) -> dict[str, Any]:
+    base_mobile = clean_display_phone(owner_mobile or "+639171234567")
+    candidate_phone = base_mobile
+    branch_idx = 2
+    while db.fetchone("SELECT id FROM shops WHERE phone = ?", (candidate_phone,)):
+        candidate_phone = f"{base_mobile}#B{branch_idx}"
+        branch_idx += 1
+
+    now = utc_now_iso()
+    exp = (utc_now() + timedelta(days=FREE_TRIAL_DAYS)).strftime("%Y-%m-%d")
+    grace = (utc_now() + timedelta(days=FREE_TRIAL_DAYS + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
+    clean_pfx = (prefix or "JB").strip().upper()[:10] or "JB"
+    inserted = db.fetchone(
+        """INSERT INTO shops (phone, owner_mobile, name, app_label, owner_name, prefix, next_seq, currency, decimals, vat_rate,
+           is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1001, 'PHP', 2, 12.0, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
+           RETURNING id""",
+        (candidate_phone, base_mobile, shop_name, shop_name, owner_name, clean_pfx, plan_code, exp, grace, now),
+    )
+    return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
+
+
+def get_accessible_shops(
+    db: DbSession,
+    mobile: str,
+    role: str,
+    primary_shop_id: int,
+) -> list[dict[str, Any]]:
+    clean_mob = clean_display_phone(mobile)
+    seen_ids: set[int] = set()
+    result: list[dict[str, Any]] = []
+
+    if clean_mob:
+        if role == "owner":
+            rows = db.fetchall(
+                """SELECT DISTINCT s.* FROM shops s
+                   LEFT JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
+                   WHERE s.is_active = 1 AND (s.owner_mobile = ? OR s.phone = ? OR su.mobile = ?)
+                   ORDER BY s.id ASC""",
+                (clean_mob, clean_mob, clean_mob),
+            )
+        else:
+            rows = db.fetchall(
+                """SELECT DISTINCT s.* FROM shops s
+                   JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
+                   WHERE s.is_active = 1 AND su.mobile = ?
+                   ORDER BY s.id ASC""",
+                (clean_mob,),
+            )
+        for r in rows:
+            sid = int(r["id"])
+            if sid not in seen_ids:
+                seen_ids.add(sid)
+                result.append(resolve_shop_subscription_status(db, r))
+
+    if primary_shop_id and primary_shop_id not in seen_ids:
+        prim = db.fetchone("SELECT * FROM shops WHERE id = ? AND is_active = 1", (primary_shop_id,))
+        if prim:
+            seen_ids.add(int(prim["id"]))
+            result.insert(0, resolve_shop_subscription_status(db, prim))
+
+    return result
+
+
+def build_linked_stores_performance(
+    db: DbSession,
+    shops_list: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    today_prefix = utc_now().strftime("%Y-%m-%d") + "%"
+    month_prefix = utc_now().strftime("%Y-%m") + "%"
+    stores_perf: list[dict[str, Any]] = []
+    totals = {
+        "store_count": len(shops_list),
+        "today_orders": 0,
+        "today_sales": 0.0,
+        "month_sales": 0.0,
+        "total_orders": 0,
+        "total_sales": 0.0,
+        "collected_amount": 0.0,
+        "outstanding_balance": 0.0,
+        "pending_count": 0,
+        "processing_count": 0,
+        "ready_count": 0,
+        "delivered_count": 0,
+    }
+
+    for s in shops_list:
+        sid = int(s["id"])
+        agg = db.fetchone(
+            """SELECT
+                 COUNT(*) AS total_orders,
+                 COALESCE(SUM(total_amount), 0) AS total_sales,
+                 COALESCE(SUM(amount_paid), 0) AS collected_amount,
+                 COALESCE(SUM(balance_due), 0) AS outstanding_balance,
+                 COALESCE(SUM(CASE WHEN ordered_at LIKE ? THEN 1 ELSE 0 END), 0) AS today_orders,
+                 COALESCE(SUM(CASE WHEN ordered_at LIKE ? THEN total_amount ELSE 0 END), 0) AS today_sales,
+                 COALESCE(SUM(CASE WHEN ordered_at LIKE ? THEN total_amount ELSE 0 END), 0) AS month_sales,
+                 COALESCE(SUM(CASE WHEN stage = 'received' THEN 1 ELSE 0 END), 0) AS pending_count,
+                 COALESCE(SUM(CASE WHEN stage IN ('processing', 'washing', 'ironing') THEN 1 ELSE 0 END), 0) AS processing_count,
+                 COALESCE(SUM(CASE WHEN stage = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count,
+                 COALESCE(SUM(CASE WHEN stage = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered_count
+               FROM orders
+               WHERE shop_id = ?""",
+            (today_prefix, today_prefix, month_prefix, sid),
+        ) or {}
+
+        item = {
+            "id": sid,
+            "name": s.get("app_label") or s["name"],
+            "appLabel": s.get("app_label") or s["name"],
+            "prefix": s["prefix"],
+            "phone": clean_display_phone(s["phone"]),
+            "ownerMobile": s.get("owner_mobile") or clean_display_phone(s["phone"]),
+            "subscriptionPlan": s["plan_code"].capitalize(),
+            "subscriptionStatus": s["subscription_status"],
+            "expiresAt": s["expires_at"],
+            "today_orders": int(agg.get("today_orders") or 0),
+            "today_sales": round(float(agg.get("today_sales") or 0), 2),
+            "month_sales": round(float(agg.get("month_sales") or 0), 2),
+            "total_orders": int(agg.get("total_orders") or 0),
+            "total_sales": round(float(agg.get("total_sales") or 0), 2),
+            "collected_amount": round(float(agg.get("collected_amount") or 0), 2),
+            "outstanding_balance": round(float(agg.get("outstanding_balance") or 0), 2),
+            "pending_count": int(agg.get("pending_count") or 0),
+            "processing_count": int(agg.get("processing_count") or 0),
+            "ready_count": int(agg.get("ready_count") or 0),
+            "delivered_count": int(agg.get("delivered_count") or 0),
+        }
+        stores_perf.append(item)
+
+        totals["today_orders"] += item["today_orders"]
+        totals["today_sales"] = round(totals["today_sales"] + item["today_sales"], 2)
+        totals["month_sales"] = round(totals["month_sales"] + item["month_sales"], 2)
+        totals["total_orders"] += item["total_orders"]
+        totals["total_sales"] = round(totals["total_sales"] + item["total_sales"], 2)
+        totals["collected_amount"] = round(totals["collected_amount"] + item["collected_amount"], 2)
+        totals["outstanding_balance"] = round(totals["outstanding_balance"] + item["outstanding_balance"], 2)
+        totals["pending_count"] += item["pending_count"]
+        totals["processing_count"] += item["processing_count"]
+        totals["ready_count"] += item["ready_count"]
+        totals["delivered_count"] += item["delivered_count"]
+
+    return (stores_perf, totals)
+
+
 def ensure_or_create_shop(
     db: DbSession,
     shop_phone: str,
@@ -472,12 +653,13 @@ def ensure_or_create_shop(
     now = utc_now_iso()
     exp = (utc_now() + timedelta(days=FREE_TRIAL_DAYS)).strftime("%Y-%m-%d")
     grace = (utc_now() + timedelta(days=FREE_TRIAL_DAYS + GRACE_PERIOD_DAYS)).strftime("%Y-%m-%d")
+    disp_owner_mob = clean_display_phone(clean_phone)
     inserted = db.fetchone(
-        """INSERT INTO shops (phone, name, owner_name, prefix, next_seq, currency, decimals, vat_rate,
+        """INSERT INTO shops (phone, owner_mobile, name, app_label, owner_name, prefix, next_seq, currency, decimals, vat_rate,
            is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
-           VALUES (?, ?, ?, 'JB', 1001, 'PHP', 2, 12.0, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
+           VALUES (?, ?, ?, ?, ?, 'JB', 1001, 'PHP', 2, 12.0, 1, ?, 'trial', 'trialing', ?, ?, 1, ?)
            RETURNING id""",
-        (clean_phone, shop_name, owner_name, plan_code, exp, grace, now),
+        (clean_phone, disp_owner_mob, shop_name, shop_name, owner_name, plan_code, exp, grace, now),
     )
     return db.fetchone("SELECT * FROM shops WHERE id = ?", (inserted["id"],))  # type: ignore[return-value]
 
@@ -689,100 +871,175 @@ def handle_http_request(
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
         return json_resp(200, {"ok": True, "currency": "PHP", "plans": plans})
 
-    # ---------------- SHOP CLOUD REGISTRATION & LOGIN ----------------
+    # ---------------- SHOP CLOUD REGISTRATION & LOGIN (WITH MULTI-STORE OWNER SUPPORT) ----------------
     if method == "POST" and path == "/api/v1/auth/register-shop":
         shop_name = (body.get("shop_name") or "").strip()
         owner_name = (body.get("owner_name") or "Shop Owner").strip()
-        mobile = (body.get("mobile") or "").strip()
+        mobile = clean_display_phone(body.get("mobile") or "")
         password = (body.get("password") or "").strip()
-        currency = "PHP"
         if not shop_name or not mobile or len(password) < 4:
             return json_resp(422, {"ok": False, "message": "Shop name, mobile number, and password (min 4 chars) are required."})
 
         with db_session() as db:
-            if db.fetchone("SELECT id FROM shops WHERE phone = ?", (mobile,)):
-                return json_resp(422, {"ok": False, "message": "A laundry shop with this mobile number is already registered."})
-            shop = ensure_or_create_shop(db, mobile, shop_name, owner_name, currency)
+            existing_user = db.fetchone("SELECT * FROM shop_users WHERE mobile = ? AND is_active = 1 ORDER BY id ASC", (mobile,))
+            if existing_user and not verify_password(password, existing_user["password_hash"]):
+                return json_resp(422, {"ok": False, "message": "This mobile number already owns a shop. Enter your existing owner password to add another store branch under your account."})
+
+            shop = create_new_branch_shop(db, mobile, shop_name, owner_name, prefix="JB", plan_code="starter")
             now = utc_now_iso()
+            pw_hash = existing_user["password_hash"] if existing_user else hash_password(password)
             user_row = db.fetchone(
                 """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
                    VALUES (?, ?, ?, ?, 'owner', 1, ?)
                    RETURNING id""",
-                (shop["id"], owner_name, mobile, hash_password(password), now),
+                (shop["id"], owner_name, mobile, pw_hash, now),
             )
             db.execute(
                 "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'shop_owner', 'shop.self_registered', ?, ?)",
                 (shop["id"], f"{shop_name} ({mobile})", now),
             )
+            accessible = get_accessible_shops(db, mobile, "owner", int(shop["id"]))
+            linked_stores, all_summary = build_linked_stores_performance(db, accessible)
 
-        tok = create_token({"scope": "shop_user", "shop_id": shop["id"], "user_id": user_row["id"], "role": "owner"})
+        tok = create_token({"scope": "shop_user", "shop_id": int(shop["id"]), "user_id": int(user_row["id"]), "mobile": mobile, "role": "owner"})
         return json_resp(201, {
             "ok": True,
             "token": tok,
-            "user": {"id": user_row["id"], "name": owner_name, "mobile": mobile, "role": "owner"},
-            "shop": {
-                "name": shop.get("app_label") or shop["name"],
-                "appLabel": shop.get("app_label") or shop["name"],
-                "phone": shop["phone"],
-                "prefix": shop["prefix"],
-                "nextSeq": shop["next_seq"],
-                "currency": "PHP",
-                "decimals": 2,
-                "vatRate": shop["vat_rate"],
-                "subscriptionPlan": shop["plan_code"].capitalize(),
-                "subscriptionStatus": shop["subscription_status"],
-                "expiresAt": shop["expires_at"],
-                "graceEndsAt": shop["grace_ends_at"],
-            },
+            "user": {"id": int(user_row["id"]), "name": owner_name, "mobile": mobile, "role": "owner"},
+            "shop": serialize_shop_payload(shop),
+            "linked_stores": linked_stores,
+            "all_stores_summary": all_summary,
         })
 
     if method == "POST" and path == "/api/v1/auth/login":
-        mobile = (body.get("mobile") or "").strip()
+        mobile = clean_display_phone(body.get("mobile") or "")
         password = (body.get("password") or "").strip()
+        req_shop_id = int(body.get("shop_id") or 0)
         with db_session() as db:
-            user = db.fetchone("SELECT * FROM shop_users WHERE mobile = ? AND is_active = 1", (mobile,))
-            if not user or not verify_password(password, user["password_hash"]):
+            candidates = db.fetchall("SELECT * FROM shop_users WHERE mobile = ? AND is_active = 1 ORDER BY id ASC", (mobile,))
+            matched_users = [u for u in candidates if verify_password(password, u["password_hash"])]
+            if not matched_users:
                 return json_resp(401, {"ok": False, "code": "INVALID_CREDENTIALS", "message": "Invalid mobile number or password."})
-            shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (user["shop_id"],))
-            if not shop or not shop["is_active"]:
-                return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "This shop account is suspended. Contact JB Technologies support."})
-            shop = resolve_shop_subscription_status(db, shop)
 
-        tok = create_token({"scope": "shop_user", "shop_id": shop["id"], "user_id": user["id"], "role": user["role"]})
+            primary_user = matched_users[0]
+            role = "owner" if any(u["role"] == "owner" for u in matched_users) else primary_user["role"]
+            accessible = get_accessible_shops(db, mobile, role, int(primary_user["shop_id"]))
+            if not accessible:
+                return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "This shop account is suspended. Contact JB Technologies support."})
+
+            shop = next((s for s in accessible if int(s["id"]) == req_shop_id), accessible[0])
+            user_for_shop = next((u for u in matched_users if int(u["shop_id"]) == int(shop["id"])), primary_user)
+            linked_stores, all_summary = build_linked_stores_performance(db, accessible)
+
+        tok = create_token({
+            "scope": "shop_user",
+            "shop_id": int(shop["id"]),
+            "user_id": int(user_for_shop["id"]),
+            "mobile": mobile,
+            "role": role,
+        })
         return json_resp(200, {
             "ok": True,
             "token": tok,
-            "user": {"id": user["id"], "name": user["name"], "mobile": user["mobile"], "role": user["role"]},
-            "shop": {
-                "name": shop.get("app_label") or shop["name"],
-                "appLabel": shop.get("app_label") or shop["name"],
-                "phone": shop["phone"],
-                "prefix": shop["prefix"],
-                "nextSeq": shop["next_seq"],
-                "currency": "PHP",
-                "decimals": 2,
-                "vatRate": shop["vat_rate"],
-                "subscriptionPlan": shop["plan_code"].capitalize(),
-                "subscriptionStatus": shop["subscription_status"],
-                "expiresAt": shop["expires_at"],
-                "graceEndsAt": shop["grace_ends_at"],
-            },
+            "user": {"id": int(user_for_shop["id"]), "name": user_for_shop["name"], "mobile": mobile, "role": role},
+            "shop": serialize_shop_payload(shop),
+            "linked_stores": linked_stores,
+            "all_stores_summary": all_summary,
+        })
+
+    if method == "POST" and path == "/api/v1/auth/switch-store":
+        claims = verify_token(extract_bearer(headers))
+        if not claims or claims.get("scope") != "shop_user":
+            return json_resp(401, {"ok": False, "code": "AUTH_REQUIRED", "message": "Sign-in required to switch stores."})
+        target_shop_id = int(body.get("shop_id") or 0)
+        with db_session() as db:
+            accessible = get_accessible_shops(
+                db,
+                str(claims.get("mobile") or ""),
+                str(claims.get("role") or "owner"),
+                int(claims.get("shop_id") or 0),
+            )
+            shop = next((s for s in accessible if int(s["id"]) == target_shop_id), None)
+            if not shop:
+                return json_resp(403, {"ok": False, "message": "Store not linked to your account or currently suspended."})
+
+            customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
+            orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
+            orders = [{
+                "id": r["id"],
+                "orderNumber": r["order_number"],
+                "invoiceNumber": r["invoice_number"],
+                "customerId": r["customer_id"],
+                "customerName": r["customer_name"],
+                "customerMobile": r["customer_mobile"],
+                "items": json.loads(r["items_json"]),
+                "garments": r["garments"],
+                "subtotal": r["subtotal"],
+                "discountAmount": r["discount_amount"],
+                "vatAmount": r["vat_amount"],
+                "totalAmount": r["total_amount"],
+                "amountPaid": r["amount_paid"],
+                "balanceDue": r["balance_due"],
+                "paymentStatus": r["payment_status"],
+                "stage": r["stage"],
+                "notes": r["notes"],
+                "orderedAt": r["ordered_at"],
+                "expectedDate": r["expected_date"],
+                "synced": True,
+            } for r in orders_raw]
+            payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
+            notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
+            linked_stores, all_summary = build_linked_stores_performance(db, accessible)
+
+        new_tok = create_token({
+            "scope": "shop_user",
+            "shop_id": int(shop["id"]),
+            "user_id": int(claims.get("user_id") or 1),
+            "mobile": str(claims.get("mobile") or ""),
+            "role": str(claims.get("role") or "owner"),
+        })
+        return json_resp(200, {
+            "ok": True,
+            "token": new_tok,
+            "shop": serialize_shop_payload(shop),
+            "customers": customers,
+            "orders": orders,
+            "payments": payments,
+            "notifications": notifs,
+            "linked_stores": linked_stores,
+            "all_stores_summary": all_summary,
         })
 
     # ---------------- TWO-WAY OFFLINE / ONLINE CLOUD SYNC ----------------
     if method == "GET" and path == "/api/v1/sync/pull":
         claims = verify_token(extract_bearer(headers))
         shop_phone = headers.get("x-shop-phone") or headers.get("X-Shop-Phone") or (qs.get("shop_phone") or ["+639171234567"])[0]
+        req_shop_id = int((qs.get("shop_id") or ["0"])[0] or 0)
         with db_session() as db:
+            accessible: list[dict[str, Any]] = []
             if claims and claims.get("scope") == "shop_user":
-                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (claims["shop_id"],))
+                accessible = get_accessible_shops(
+                    db,
+                    str(claims.get("mobile") or ""),
+                    str(claims.get("role") or "owner"),
+                    int(claims.get("shop_id") or 0),
+                )
+                shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
+                if not shop:
+                    shop = next((s for s in accessible if int(s["id"]) == int(claims["shop_id"])), None)
+                if not shop and accessible:
+                    shop = accessible[0]
             else:
-                shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
+                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (req_shop_id,)) if req_shop_id else None
+                if not shop:
+                    shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
             if not shop:
                 shop = ensure_or_create_shop(db, shop_phone)
             if not shop["is_active"]:
                 return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "Shop account suspended by JB Technologies Admin."})
             shop = resolve_shop_subscription_status(db, shop)
+            if not accessible:
+                accessible = [shop]
 
             customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
             orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
@@ -812,6 +1069,7 @@ def handle_http_request(
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
             rel = get_current_app_release(db)
+            linked_stores, all_summary = build_linked_stores_performance(db, accessible)
 
         vcode = int(rel["version_code"])
         return json_resp(200, {
@@ -825,20 +1083,9 @@ def handle_http_request(
                 "download_path": f"/download-apk?v={vcode}",
             },
             "plans": plans,
-            "shop": {
-                "name": shop.get("app_label") or shop["name"],
-                "appLabel": shop.get("app_label") or shop["name"],
-                "phone": shop["phone"],
-                "prefix": shop["prefix"],
-                "nextSeq": shop["next_seq"],
-                "currency": "PHP",
-                "decimals": 2,
-                "vatRate": shop["vat_rate"],
-                "subscriptionPlan": shop["plan_code"].capitalize(),
-                "subscriptionStatus": shop["subscription_status"],
-                "expiresAt": shop["expires_at"],
-                "graceEndsAt": shop["grace_ends_at"],
-            },
+            "shop": serialize_shop_payload(shop),
+            "linked_stores": linked_stores,
+            "all_stores_summary": all_summary,
             "customers": customers,
             "orders": orders,
             "payments": payments,
@@ -848,15 +1095,26 @@ def handle_http_request(
     if method == "POST" and path == "/api/v1/sync/push":
         claims = verify_token(extract_bearer(headers))
         shop_phone = headers.get("x-shop-phone") or headers.get("X-Shop-Phone") or body.get("shop_phone") or "+639171234567"
+        req_shop_id = int(body.get("shop_id") or 0)
         shop_name = body.get("shop_name") or "JB Laundry Shop"
         currency = body.get("currency") or "PHP"
         ops = body.get("operations") or []
 
         with db_session() as db:
             if claims and claims.get("scope") == "shop_user":
-                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (claims["shop_id"],))
+                accessible = get_accessible_shops(
+                    db,
+                    str(claims.get("mobile") or ""),
+                    str(claims.get("role") or "owner"),
+                    int(claims.get("shop_id") or 0),
+                )
+                shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
+                if not shop:
+                    shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (claims["shop_id"],))
             else:
-                shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
+                shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (req_shop_id,)) if req_shop_id else None
+                if not shop:
+                    shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
             if not shop:
                 shop = ensure_or_create_shop(db, shop_phone, shop_name, "Shop Owner", currency)
 
@@ -1026,14 +1284,24 @@ def handle_http_request(
 
         if method == "GET" and path == "/api/v1/admin/overview":
             with db_session() as db:
+                raw_shops = db.fetchall("SELECT * FROM shops ORDER BY id ASC")
+                owner_counts: dict[str, int] = {}
+                for rs in raw_shops:
+                    om = clean_display_phone(rs.get("owner_mobile") or rs["phone"])
+                    owner_counts[om] = owner_counts.get(om, 0) + 1
+
                 shops = []
-                for s in db.fetchall("SELECT * FROM shops ORDER BY id ASC"):
+                for s in raw_shops:
                     s = resolve_shop_subscription_status(db, s)
                     ord_cnt = db.fetchone("SELECT COUNT(*) as c FROM orders WHERE shop_id = ?", (s["id"],))["c"]  # type: ignore[index]
                     sales_sum = db.fetchone("SELECT COALESCE(SUM(total_amount), 0) as v FROM orders WHERE shop_id = ?", (s["id"],))["v"]  # type: ignore[index]
                     d = dict(s)
                     d.pop("wa_access_token", None)
                     d.pop("sms_api_key", None)
+                    om = clean_display_phone(s.get("owner_mobile") or s["phone"])
+                    d["owner_mobile"] = om
+                    d["display_phone"] = clean_display_phone(s["phone"])
+                    d["owner_store_count"] = owner_counts.get(om, 1)
                     d["orders_count"] = ord_cnt
                     d["aggregate_sales"] = round(float(sales_sum), 3)
                     shops.append(d)
@@ -1116,6 +1384,7 @@ def handle_http_request(
             app_label = (body.get("app_label") or "").strip()
             owner_name = (body.get("owner_name") or "").strip()
             prefix = (body.get("prefix") or "JB").strip().upper()[:10] or "JB"
+            owner_mobile = clean_display_phone(body.get("owner_mobile") or "")
             if not shop_id or not app_label:
                 return json_resp(422, {"ok": False, "message": "Shop ID and Personalized App Label are required."})
 
@@ -1124,37 +1393,96 @@ def handle_http_request(
                 if not s:
                     return json_resp(404, {"ok": False, "message": "Shop not found."})
                 final_owner = owner_name or s["owner_name"]
+                final_owner_mob = owner_mobile or clean_display_phone(s.get("owner_mobile") or s["phone"])
                 db.execute(
-                    "UPDATE shops SET app_label = ?, name = ?, owner_name = ?, prefix = ? WHERE id = ?",
-                    (app_label, app_label, final_owner, prefix, shop_id),
+                    "UPDATE shops SET app_label = ?, name = ?, owner_name = ?, prefix = ?, owner_mobile = ? WHERE id = ?",
+                    (app_label, app_label, final_owner, prefix, final_owner_mob, shop_id),
+                )
+                # Ensure this owner_mobile has an active owner login row for this shop using their existing password
+                existing_target_owner = db.fetchone(
+                    "SELECT password_hash FROM shop_users WHERE mobile = ? AND role = 'owner' ORDER BY id ASC",
+                    (final_owner_mob,),
+                )
+                fallback_owner = db.fetchone(
+                    "SELECT password_hash FROM shop_users WHERE shop_id = ? AND role = 'owner' ORDER BY id ASC",
+                    (shop_id,),
+                )
+                pw_hash = (existing_target_owner or fallback_owner or {}).get("password_hash") or hash_password("1234")
+                db.execute(
+                    """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                       VALUES (?, ?, ?, ?, 'owner', 1, ?)
+                       ON CONFLICT (shop_id, mobile) DO UPDATE SET name = EXCLUDED.name, role = 'owner', is_active = 1""",
+                    (shop_id, final_owner, final_owner_mob, pw_hash, utc_now_iso()),
                 )
                 db.execute(
                     "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_branding_updated', ?, ?)",
-                    (shop_id, f"App Label='{app_label}', Prefix='{prefix}-'", utc_now_iso()),
+                    (shop_id, f"App Label='{app_label}', Prefix='{prefix}-', OwnerMobile='{final_owner_mob}'", utc_now_iso()),
                 )
             return json_resp(200, {"ok": True})
+
+        if method == "POST" and path == "/api/v1/admin/add-branch":
+            parent_shop_id = int(body.get("parent_shop_id", 0))
+            branch_label = (body.get("app_label") or "").strip()
+            prefix = (body.get("prefix") or "BR2").strip().upper()[:10] or "BR2"
+            if not parent_shop_id or not branch_label:
+                return json_resp(422, {"ok": False, "message": "Parent shop ID and new branch App Label are required."})
+
+            with db_session() as db:
+                parent = db.fetchone("SELECT * FROM shops WHERE id = ?", (parent_shop_id,))
+                if not parent:
+                    return json_resp(404, {"ok": False, "message": "Parent shop not found."})
+                owner_mob = clean_display_phone(parent.get("owner_mobile") or parent["phone"])
+                owner_name = parent["owner_name"]
+                plan_code = parent["plan_code"]
+                new_shop = create_new_branch_shop(db, owner_mob, branch_label, owner_name, prefix=prefix, plan_code=plan_code)
+
+                existing_owner = db.fetchone(
+                    "SELECT password_hash FROM shop_users WHERE mobile = ? AND is_active = 1 ORDER BY id ASC",
+                    (owner_mob,),
+                ) or db.fetchone(
+                    "SELECT password_hash FROM shop_users WHERE shop_id = ? AND role = 'owner' ORDER BY id ASC",
+                    (parent_shop_id,),
+                )
+                pw_hash = (existing_owner or {}).get("password_hash") or hash_password("1234")
+                now = utc_now_iso()
+                db.execute(
+                    """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                       VALUES (?, ?, ?, ?, 'owner', 1, ?)
+                       ON CONFLICT (shop_id, mobile) DO UPDATE SET is_active = 1, role = 'owner'""",
+                    (new_shop["id"], owner_name, owner_mob, pw_hash, now),
+                )
+                db.execute(
+                    "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.branch_added', ?, ?)",
+                    (new_shop["id"], f"New branch '{branch_label}' ({prefix}-) linked to owner {owner_mob}", now),
+                )
+            return json_resp(201, {"ok": True, "shop": serialize_shop_payload(new_shop)})
 
         if method == "POST" and path == "/api/v1/admin/register-shop":
             name = (body.get("name") or "").strip()
             owner_name = (body.get("owner_name") or "Shop Owner").strip()
-            phone = (body.get("phone") or "").strip()
+            phone = clean_display_phone(body.get("phone") or "")
             pin = (body.get("password") or "1234").strip()
             prefix = (body.get("prefix") or "JB").strip().upper()[:10] or "JB"
-            currency = "PHP"
             plan_code = (body.get("plan_code") or "starter").strip().lower()
             if not name or not phone:
                 return json_resp(422, {"ok": False, "message": "Shop name and phone are required."})
 
             with db_session() as db:
-                shop = ensure_or_create_shop(db, phone, name, owner_name, currency, plan_code)
-                db.execute("UPDATE shops SET app_label = ?, name = ?, prefix = ? WHERE id = ?", (name, name, prefix, shop["id"]))
+                shop = create_new_branch_shop(db, phone, name, owner_name, prefix=prefix, plan_code=plan_code)
+                pw_hash = hash_password(pin)
+                now = utc_now_iso()
+                # Sync owner password across all branches belonging to this owner mobile so 1 login unlocks all their stores
                 db.execute(
                     """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
                        VALUES (?, ?, ?, ?, 'owner', 1, ?)
-                       ON CONFLICT (shop_id, mobile) DO UPDATE SET password_hash = EXCLUDED.password_hash""",
-                    (shop["id"], owner_name, phone, hash_password(pin), utc_now_iso()),
+                       ON CONFLICT (shop_id, mobile) DO UPDATE SET password_hash = EXCLUDED.password_hash, is_active = 1""",
+                    (shop["id"], owner_name, phone, pw_hash, now),
                 )
-                db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_provisioned', ?, ?)", (shop["id"], f"{name} ({phone})", utc_now_iso()))
+                db.execute(
+                    "UPDATE shop_users SET password_hash = ? WHERE mobile = ? AND role = 'owner'",
+                    (pw_hash, phone),
+                )
+                db.execute("INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (?, 'platform_admin', 'admin.shop_provisioned', ?, ?)", (shop["id"], f"{name} ({phone})", now))
             return json_resp(201, {"ok": True})
 
         if method == "POST" and path == "/api/v1/admin/shop-action":
@@ -1360,14 +1688,32 @@ async function saveShopBranding(shopId) {
   const app_label = document.getElementById('sb-lbl-' + shopId).value.trim();
   const owner_name = document.getElementById('sb-own-' + shopId).value.trim();
   const prefix = document.getElementById('sb-pfx-' + shopId).value.trim();
+  const owner_mobile = document.getElementById('sb-mob-' + shopId).value.trim();
   if (!app_label) { alert('App Label cannot be empty.'); return; }
   const res = await fetch('/api/v1/admin/update-shop-branding', {
     method: 'POST', headers: authHeaders(),
-    body: JSON.stringify({ shop_id: shopId, app_label, owner_name, prefix })
+    body: JSON.stringify({ shop_id: shopId, app_label, owner_name, prefix, owner_mobile })
   });
   if (res.ok) {
-    alert('Personalized App Label updated to "' + app_label + '" (' + (prefix || 'JB').toUpperCase() + '-)! The shop phone will update automatically within seconds.');
+    alert('Saved "' + app_label + '" (' + (prefix || 'JB').toUpperCase() + '-) linked to Owner Mobile ' + owner_mobile + '! All stores sharing this Owner Mobile appear under one Owner login.');
     fetchOverview(true);
+  }
+}
+
+async function addOwnerBranch(parentShopId, ownerName, ownerMob) {
+  const app_label = prompt('Enter Personalized App Label for ' + ownerName + ' (' + ownerMob + ') new store branch:', '');
+  if (!app_label || !app_label.trim()) return;
+  const prefix = prompt('Enter Receipt / Order Prefix for "' + app_label.trim() + '" (e.g. BR2, MK, QC):', 'BR2') || 'BR2';
+  const res = await fetch('/api/v1/admin/add-branch', {
+    method: 'POST', headers: authHeaders(),
+    body: JSON.stringify({ parent_shop_id: parentShopId, app_label: app_label.trim(), prefix: prefix.trim() })
+  });
+  if (res.ok) {
+    alert('New store branch "' + app_label.trim() + '" created and linked to ' + ownerMob + '! The owner can now switch between stores and view All-Stores Performance from their existing login.');
+    fetchOverview(true);
+  } else {
+    const d = await res.json();
+    alert(d.message || 'Could not add branch.');
   }
 }
 
@@ -1467,9 +1813,10 @@ function renderRoot() {
           </table>
         </div>
         <div class="card">
-          <h3 style="margin-top:0">Subscribed Laundry Businesses (Personalize App Name Label & Subscriptions)</h3>
+          <h3 style="margin-top:0">Subscribed Laundry Businesses (Personalize App Label, Link Multi-Store Owners & Subscriptions)</h3>
+          <p style="margin:0 0 12px;font-size:12px;color:#64748B"><b>Multi-Store Owners:</b> Click <b>＋ Add Branch</b> on any row (or assign the same <b>Owner Login Mobile</b> to multiple stores) so one owner login unlocks all their branches and the All-Stores Performance Switcher.</p>
           <table>
-            <thead><tr><th>Personalized App Label & Owner</th><th>Order Prefix</th><th>Login Mobile</th><th>Plan & Status</th><th>Expires</th><th>Orders & Sales</th><th>Subscription Control</th></tr></thead>
+            <thead><tr><th>Personalized App Label & Owner</th><th>Order Prefix</th><th>Owner Login Mobile</th><th>Plan & Status</th><th>Expires</th><th>Orders & Sales</th><th>Subscription Control</th></tr></thead>
             <tbody>
               ${d.shops.map(s => `
                 <tr>
@@ -1479,9 +1826,13 @@ function renderRoot() {
                   </td>
                   <td>
                     <input id="sb-pfx-${s.id}" value="${(s.prefix || 'JB').replace(/"/g, '&quot;')}" style="width:62px;font-weight:700;text-transform:uppercase"><br>
-                    <button class="btn btn-primary" style="margin-top:4px" onclick="saveShopBranding(${s.id})">💾 Save Label</button>
+                    <button class="btn btn-primary" style="margin-top:4px" onclick="saveShopBranding(${s.id})">💾 Save</button>
                   </td>
-                  <td>${s.phone}</td>
+                  <td>
+                    <input id="sb-mob-${s.id}" value="${(s.owner_mobile || s.display_phone || s.phone || '').replace(/"/g, '&quot;')}" style="width:130px;font-size:12px;padding:5px 8px;margin-bottom:4px" title="Owner Login Mobile (stores sharing this mobile appear under 1 Owner account)"><br>
+                    ${s.owner_store_count > 1 ? `<span class="badge bg-blue">🏢 ${s.owner_store_count} Linked Stores</span> ` : ''}
+                    <button class="btn" style="padding:3px 8px;font-size:11px;margin-top:2px" onclick="addOwnerBranch(${s.id}, '${(s.owner_name || 'Owner').replace(/'/g, '')}', '${(s.owner_mobile || s.display_phone || s.phone || '').replace(/'/g, '')}')">＋ Add Branch</button>
+                  </td>
                   <td>
                     <span class="badge ${s.subscription_status==='active'?'bg-green':(s.subscription_status==='expired_readonly'?'bg-amber':'bg-blue')}">${s.plan_code.toUpperCase()} · ${s.subscription_status.toUpperCase()}</span>
                     ${!s.is_active ? '<span class="badge bg-rose">SUSPENDED</span>' : ''}

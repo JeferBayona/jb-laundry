@@ -1,6 +1,6 @@
 {
-    "version_code":  4,
-    "version_name":  "1.0.4",
-    "release_notes":  "Native Android real-time OTA Auto-Update engine, personalized Shop App Label sync, Walk-in SMS, and PhP-only clean English UI.",
+    "version_code":  5,
+    "version_name":  "1.0.5",
+    "release_notes":  "Added Multi-Store Owner Account, 1-Tap Store Switcher, All-Stores Performance Dashboard, and Native Android OTA Auto-Update.",
     "force_update":  false
 }

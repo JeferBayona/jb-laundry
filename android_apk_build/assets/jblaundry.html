@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 4 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.4" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 5 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.5" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -220,6 +220,7 @@
       locale: "en",
       currentUser: null,
       shop: {
+        id: 0,
         name: "JB Laundry",
         appLabel: "",
         prefix: "JB",
@@ -262,7 +263,10 @@
       orders: [],
       payments: [],
       notifications: [],
-      syncQueue: []
+      syncQueue: [],
+      linkedStores: [],
+      allStoresSummary: null,
+      storeVaults: {}
     };
   }
 
@@ -290,9 +294,11 @@
         if (merged.shop.name === "JB Laundry Express" && !merged.shop.appLabel) {
           merged.shop.name = "JB Laundry";
         }
-        if (!Array.isArray(merged.catalog) || merged.catalog.some(it => it && (it.ar || /[\u0600-\u06FF]/.test(JSON.stringify(it)) || Number(it.rate) < 5))) {
+        if (!Array.isArray(merged.catalog) || merged.catalog.some(it => it && (/[\u0600-\u06FF]/.test(JSON.stringify(it)) || it.en === "Dishdasha"))) {
           merged.catalog = DEFAULT_CATALOG;
         }
+        if (!Array.isArray(merged.linkedStores)) merged.linkedStores = [];
+        if (!merged.storeVaults || typeof merged.storeVaults !== "object") merged.storeVaults = {};
         return merged;
       }
     } catch (e) {}
@@ -324,12 +330,15 @@
     activeReceiptOrder: null,
     activePaymentOrder: null,
     activeHistoryCustomer: null,
+    showStoreSwitcherModal: false,
+    switchingStore: false,
     pendingAppUpdate: null,
     dismissedUpdateCode: 0
   };
 
   window.__handleAndroidBack = function() {
-    if (ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
+    if (ui.showStoreSwitcherModal || ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
+      ui.showStoreSwitcherModal = false;
       ui.activeReceiptOrder = null;
       ui.activePaymentOrder = null;
       ui.activeHistoryCustomer = null;
@@ -616,6 +625,138 @@
   let cloudConnected = false;
   let syncInFlight = false;
 
+  function isMultiStoreOwner() {
+    return !!(state.currentUser && state.currentUser.role === "owner" && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
+  }
+
+  function saveCurrentStoreVault() {
+    const sid = Number(state.shop.id) || 0;
+    if (!sid) return;
+    if (!state.storeVaults) state.storeVaults = {};
+    state.storeVaults[String(sid)] = {
+      shop: JSON.parse(JSON.stringify(state.shop)),
+      orders: JSON.parse(JSON.stringify(state.orders || [])),
+      customers: JSON.parse(JSON.stringify(state.customers || [])),
+      payments: JSON.parse(JSON.stringify(state.payments || [])),
+      notifications: JSON.parse(JSON.stringify(state.notifications || [])),
+      syncQueue: JSON.parse(JSON.stringify(state.syncQueue || []))
+    };
+  }
+
+  async function switchActiveStore(targetShopId, targetTabAfter) {
+    const nextId = Number(targetShopId) || 0;
+    if (!nextId || ui.switchingStore) return;
+    if (nextId === Number(state.shop.id)) {
+      ui.showStoreSwitcherModal = false;
+      if (targetTabAfter) ui.tab = targetTabAfter;
+      render();
+      return;
+    }
+
+    ui.switchingStore = true;
+    ui.showStoreSwitcherModal = false;
+    // Try pushing any queued ops for current store before switching
+    if (state.syncQueue.length > 0) {
+      try { await tryCloudSync(false); } catch (e) {}
+    }
+    saveCurrentStoreVault();
+
+    // Immediately restore local cached vault if available for instant switch
+    const cached = state.storeVaults && state.storeVaults[String(nextId)];
+    const targetMeta = (state.linkedStores || []).find(s => Number(s.id) === nextId);
+    const prevToken = state.shop.authToken;
+    const base = getActiveApiBase();
+
+    if (cached) {
+      state.shop = Object.assign({}, state.shop, cached.shop, { apiBaseUrl: base });
+      state.orders = cached.orders || [];
+      state.customers = cached.customers || [];
+      state.payments = cached.payments || [];
+      state.notifications = cached.notifications || [];
+      state.syncQueue = cached.syncQueue || [];
+    } else if (targetMeta) {
+      state.shop = Object.assign({}, state.shop, {
+        id: nextId,
+        name: targetMeta.appLabel || targetMeta.name,
+        appLabel: targetMeta.appLabel || targetMeta.name,
+        prefix: targetMeta.prefix || "JB",
+        phone: targetMeta.phone || state.shop.phone,
+        subscriptionPlan: targetMeta.subscriptionPlan || state.shop.subscriptionPlan,
+        subscriptionStatus: targetMeta.subscriptionStatus || state.shop.subscriptionStatus,
+        expiresAt: targetMeta.expiresAt || state.shop.expiresAt
+      });
+      state.orders = [];
+      state.customers = [];
+      state.payments = [];
+      state.notifications = [];
+      state.syncQueue = [];
+    }
+    ui.cart = [];
+    document.title = state.shop.name;
+    if (targetTabAfter) ui.tab = targetTabAfter;
+    render();
+
+    try {
+      const res = await apiFetch(base + "/auth/switch-store", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": "Bearer " + prevToken
+        },
+        body: JSON.stringify({ shop_id: nextId })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.ok && data.shop) {
+          Object.assign(state.shop, data.shop, {
+            id: Number(data.shop.id) || nextId,
+            name: data.shop.appLabel || data.shop.name,
+            appLabel: data.shop.appLabel || data.shop.name,
+            authToken: data.token || prevToken,
+            apiBaseUrl: base
+          });
+          document.title = state.shop.name;
+          if (state.syncQueue.length === 0 && Array.isArray(data.orders)) state.orders = data.orders;
+          if (state.syncQueue.length === 0 && Array.isArray(data.customers)) {
+            state.customers = data.customers.map(rc => ({
+              id: rc.id,
+              name: rc.name,
+              mobile: rc.mobile,
+              address: rc.address || "",
+              waOptIn: !!rc.wa_opt_in,
+              registeredAt: rc.registered_at
+            }));
+          }
+          if (Array.isArray(data.payments)) state.payments = data.payments;
+          if (Array.isArray(data.notifications)) {
+            state.notifications = data.notifications.map(n => ({
+              id: n.id,
+              orderNumber: n.order_number,
+              mobile: n.mobile,
+              channel: n.channel,
+              eventType: n.event_type,
+              message: n.message,
+              status: n.status,
+              createdAt: n.created_at
+            }));
+          }
+          if (Array.isArray(data.linked_stores)) state.linkedStores = data.linked_stores;
+          if (data.all_stores_summary) state.allStoresSummary = data.all_stores_summary;
+          saveCurrentStoreVault();
+          persist();
+          toast("Switched to " + state.shop.name);
+        }
+      }
+    } catch (e) {
+      toast("Switched to " + state.shop.name + " (Offline Cache)");
+    } finally {
+      ui.switchingStore = false;
+      persist();
+      render();
+    }
+  }
+
   function enqueueSync(entityType, entityId, action, payload) {
     state.syncQueue.push({
       operation_uuid: "op-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
@@ -656,6 +797,7 @@
           headers: pushHeaders,
           body: JSON.stringify({
             device_id: "android-apk-pos",
+            shop_id: Number(state.shop.id) || 0,
             shop_phone: state.shop.phone || "+639171234567",
             shop_name: state.shop.name,
             currency: state.shop.currency,
@@ -685,7 +827,7 @@
       };
       if (state.shop.authToken) pullHeaders["Authorization"] = "Bearer " + state.shop.authToken;
 
-      const pullRes = await apiFetch(base + "/sync/pull?shop_phone=" + encodeURIComponent(state.shop.phone || "+639171234567") + "&t=" + Date.now(), {
+      const pullRes = await apiFetch(base + "/sync/pull?shop_phone=" + encodeURIComponent(state.shop.phone || "+639171234567") + "&shop_id=" + (Number(state.shop.id) || 0) + "&t=" + Date.now(), {
         headers: pullHeaders
       });
 
@@ -707,6 +849,10 @@
         }
 
         if (pull.shop) {
+          if (pull.shop.id && Number(pull.shop.id) !== Number(state.shop.id)) {
+            state.shop.id = Number(pull.shop.id);
+            changed = true;
+          }
           state.shop.currency = "PHP";
           state.shop.decimals = 2;
           const remoteLabel = (pull.shop.appLabel || pull.shop.name || "").trim();
@@ -738,6 +884,23 @@
           }
           if (pull.shop.nextSeq && pull.shop.nextSeq > state.shop.nextSeq) {
             state.shop.nextSeq = pull.shop.nextSeq;
+            changed = true;
+          }
+        }
+
+        if (Array.isArray(pull.linked_stores)) {
+          const prevLs = JSON.stringify(state.linkedStores || []);
+          const nextLs = JSON.stringify(pull.linked_stores);
+          if (prevLs !== nextLs) {
+            state.linkedStores = pull.linked_stores;
+            changed = true;
+          }
+        }
+        if (pull.all_stores_summary) {
+          const prevSum = JSON.stringify(state.allStoresSummary || {});
+          const nextSum = JSON.stringify(pull.all_stores_summary);
+          if (prevSum !== nextSum) {
+            state.allStoresSummary = pull.all_stores_summary;
             changed = true;
           }
         }
@@ -864,6 +1027,7 @@
 
     let bodyHtml = "";
     if (ui.tab === "dashboard") bodyHtml = renderDashboard();
+    else if (ui.tab === "multistore") bodyHtml = renderMultiStorePerformance();
     else if (ui.tab === "billing") bodyHtml = renderPosBilling();
     else if (ui.tab === "orders") bodyHtml = renderOrders();
     else if (ui.tab === "customers") bodyHtml = renderCustomers();
@@ -871,12 +1035,16 @@
     else if (ui.tab === "settings") bodyHtml = renderSettings();
 
     const pendingQ = state.syncQueue.length;
+    const multiOwner = isMultiStoreOwner();
 
     root.innerHTML =
       '<div class="topbar">' +
-        '<div>' +
-          '<div class="topbar-title">' + escapeHtml(state.shop.name) + '</div>' +
-          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · PhP (₱) · v' + escapeHtml(getInstalledVersionName()) + '</div>' +
+        '<div style="min-width:0;flex:1">' +
+          '<div class="topbar-title" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<span>' + escapeHtml(state.shop.name) + '</span>' +
+            (multiOwner ? '<button class="pill pill-lang" id="btn-open-store-switcher" style="font-size:11px;padding:3px 9px">🏢 ' + state.linkedStores.length + ' Stores ▾</button>' : '') +
+          '</div>' +
+          '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · ' + escapeHtml(state.shop.prefix || 'JB') + '- · PhP (₱) · v' + escapeHtml(getInstalledVersionName()) + '</div>' +
         '</div>' +
         '<div class="row">' +
           '<button class="pill ' + (pendingQ === 0 && cloudConnected ? 'pill-sync-ok' : 'pill-sync-q') + '" id="btn-sync-now">' +
@@ -887,6 +1055,7 @@
       (isReadOnly() ? '<div class="readonly-banner">🔒 ' + escapeHtml(t("readOnlyMsg")) + '</div>' : '') +
       '<div class="container">' + bodyHtml + '</div>' +
       renderBottomNav() +
+      (ui.showStoreSwitcherModal ? renderStoreSwitcherModal() : '') +
       (ui.activeReceiptOrder ? renderReceiptModal(ui.activeReceiptOrder) : '') +
       (ui.activePaymentOrder ? renderPaymentModal(ui.activePaymentOrder) : '') +
       (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '') +
@@ -921,14 +1090,170 @@
             ) : '') +
             '<button class="btn btn-outline" id="btn-switch-reg" style="margin-top:10px">' + escapeHtml(t("registerShop")) + '</button>'
           ) : (
-            '<div class="field"><label>Laundry Shop Name</label><input class="input" id="reg-shop" placeholder="e.g. JB FreshSpin Laundry"></div>' +
+            '<div class="field"><label>Laundry Shop / Branch Name</label><input class="input" id="reg-shop" placeholder="e.g. JB FreshSpin Laundry - Branch 2"></div>' +
             '<div class="field"><label>Owner Full Name</label><input class="input" id="reg-owner" placeholder="Owner Name"></div>' +
-            '<div class="field"><label>Mobile Number</label><input class="input" id="reg-mobile" type="tel" placeholder="e.g. 09171234567"></div>' +
+            '<div class="field"><label>Owner Mobile Number</label><input class="input" id="reg-mobile" type="tel" placeholder="e.g. 09171234567"></div>' +
             '<div class="field"><label>PIN / Password</label><input class="input" id="reg-pin" type="password" value="1234"></div>' +
+            '<div style="font-size:11px;color:var(--slate-500);margin-bottom:10px">Tip: Already have an owner account? Enter your existing Owner Mobile & Password to add another store branch under your single login!</div>' +
             '<button class="btn btn-green" id="btn-do-reg">' + escapeHtml(t("registerShop")) + '</button>' +
             '<button class="btn btn-outline" id="btn-switch-login" style="margin-top:8px">Back to Sign In</button>'
           )) +
           '<button class="btn btn-outline btn-sm" id="btn-auth-check-update" style="margin-top:14px;width:100%">🔄 Check for App Update (v' + escapeHtml(getInstalledVersionName()) + ')</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderMultiStoreBar() {
+    if (!isMultiStoreOwner()) return '';
+    const sum = state.allStoresSummary || {};
+    return (
+      '<div class="card" style="background:linear-gradient(135deg,#F0F9FF,#E0F2FE);border-color:#BAE6FD;padding:13px 14px;margin-bottom:12px">' +
+        '<div class="row-between" style="flex-wrap:wrap;gap:6px">' +
+          '<div>' +
+            '<div style="font-size:11px;font-weight:800;color:#0369A1;letter-spacing:0.5px">🏢 MULTI-STORE OWNER ACCOUNT (' + state.linkedStores.length + ' STORES)</div>' +
+            '<div style="font-size:13px;font-weight:700;margin-top:2px">All Stores Today: <span style="color:var(--green)">' + fmtMoney(sum.today_sales || 0) + '</span> (' + (sum.today_orders || 0) + ' orders)</div>' +
+          '</div>' +
+          '<button class="btn btn-primary btn-sm" data-goto-tab="multistore">📊 All Stores Performance</button>' +
+        '</div>' +
+        '<div class="chips" style="margin:8px 0 0">' +
+          state.linkedStores.map(st => {
+            const active = Number(st.id) === Number(state.shop.id) && ui.tab !== "multistore";
+            return '<button class="chip ' + (active ? 'active' : '') + '" data-switch-store="' + st.id + '">' +
+              (active ? '✓ ' : '') + escapeHtml(st.appLabel || st.name) + ' (' + fmtMoney(st.today_sales || 0) + ')' +
+            '</button>';
+          }).join("") +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderMultiStorePerformance() {
+    const stores = Array.isArray(state.linkedStores) && state.linkedStores.length > 0
+      ? state.linkedStores
+      : [{
+          id: state.shop.id || 1,
+          name: state.shop.name,
+          appLabel: state.shop.name,
+          prefix: state.shop.prefix,
+          subscriptionPlan: state.shop.subscriptionPlan,
+          subscriptionStatus: state.shop.subscriptionStatus,
+          today_orders: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).length,
+          today_sales: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
+          month_sales: state.orders.reduce((s, o) => s + o.totalAmount, 0),
+          total_orders: state.orders.length,
+          total_sales: state.orders.reduce((s, o) => s + o.totalAmount, 0),
+          collected_amount: state.orders.reduce((s, o) => s + o.amountPaid, 0),
+          outstanding_balance: state.orders.reduce((s, o) => s + o.balanceDue, 0),
+          pending_count: state.orders.filter(o => o.stage === "received").length,
+          processing_count: state.orders.filter(o => ["processing", "washing", "ironing"].indexOf(o.stage) >= 0).length,
+          ready_count: state.orders.filter(o => o.stage === "ready").length,
+          delivered_count: state.orders.filter(o => o.stage === "delivered").length
+        }];
+
+    const sum = state.allStoresSummary || {
+      store_count: stores.length,
+      today_orders: stores.reduce((a, b) => a + (b.today_orders || 0), 0),
+      today_sales: stores.reduce((a, b) => a + (b.today_sales || 0), 0),
+      month_sales: stores.reduce((a, b) => a + (b.month_sales || 0), 0),
+      total_orders: stores.reduce((a, b) => a + (b.total_orders || 0), 0),
+      total_sales: stores.reduce((a, b) => a + (b.total_sales || 0), 0),
+      collected_amount: stores.reduce((a, b) => a + (b.collected_amount || 0), 0),
+      outstanding_balance: stores.reduce((a, b) => a + (b.outstanding_balance || 0), 0),
+      pending_count: stores.reduce((a, b) => a + (b.pending_count || 0), 0),
+      processing_count: stores.reduce((a, b) => a + (b.processing_count || 0), 0),
+      ready_count: stores.reduce((a, b) => a + (b.ready_count || 0), 0),
+      delivered_count: stores.reduce((a, b) => a + (b.delivered_count || 0), 0)
+    };
+
+    const grandTotalSales = Math.max(0.01, Number(sum.total_sales) || 0);
+
+    return (
+      '<div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">' +
+        '<div>' +
+          '<h2 style="margin:0;font-size:20px">🏢 All-Stores Performance (' + stores.length + ' Branches)</h2>' +
+          '<div style="font-size:12px;color:var(--slate-500)">Combined real-time performance across all stores under ' + escapeHtml(state.currentUser.mobile || "") + '</div>' +
+        '</div>' +
+        '<button class="btn btn-outline btn-sm" data-goto-tab="dashboard">← Back to Active Store</button>' +
+      '</div>' +
+      '<div class="grid-kpi">' +
+        kpiHtml("All Stores Today Sales", fmtMoney(sum.today_sales), "#16A34A") +
+        kpiHtml("All Stores Today Orders", sum.today_orders, "#0284C7") +
+        kpiHtml("Combined Monthly Sales", fmtMoney(sum.month_sales), "#0284C7") +
+        kpiHtml("Combined Total Revenue", fmtMoney(sum.total_sales), "#16A34A") +
+        kpiHtml("Total Collected", fmtMoney(sum.collected_amount), "#0891B2") +
+        kpiHtml("Total Balance Due", fmtMoney(sum.outstanding_balance), "#E11D48") +
+        kpiHtml("Chain Active / Pending", (sum.pending_count + sum.processing_count), "#7C3AED") +
+        kpiHtml("Chain Ready / Delivered", (sum.ready_count + " / " + sum.delivered_count), "#16A34A") +
+      '</div>' +
+      '<h3 style="margin:6px 0 10px;font-size:16px">Store-by-Store Performance Breakdown</h3>' +
+      stores.map(st => {
+        const isCur = Number(st.id) === Number(state.shop.id);
+        const sharePct = sum.total_sales > 0 ? Math.round(((st.total_sales || 0) / grandTotalSales) * 100) : 0;
+        return (
+          '<div class="card" style="border-width:' + (isCur ? '2px' : '1px') + ';border-color:' + (isCur ? 'var(--primary)' : 'var(--slate-200)') + '">' +
+            '<div class="row-between" style="flex-wrap:wrap;gap:8px">' +
+              '<div>' +
+                '<div style="font-size:17px;font-weight:800">' + escapeHtml(st.appLabel || st.name) +
+                  ' <span style="font-size:12px;color:var(--slate-500)">(' + escapeHtml(st.prefix || 'JB') + '-)</span>' +
+                  (isCur ? ' <span class="stage-badge" style="background:var(--primary);margin-left:4px">ACTIVE STORE</span>' : '') +
+                '</div>' +
+                '<div style="font-size:11px;color:var(--slate-500);margin-top:2px">' +
+                  escapeHtml((st.subscriptionPlan || 'Starter').toUpperCase()) + ' · ' + escapeHtml((st.subscriptionStatus || 'active').toUpperCase()) +
+                  ' · Revenue Share: <b>' + sharePct + '%</b>' +
+                '</div>' +
+              '</div>' +
+              '<button class="btn ' + (isCur ? 'btn-outline' : 'btn-primary') + ' btn-sm" data-open-store-dashboard="' + st.id + '">' +
+                (isCur ? 'Viewing This Store' : 'Switch to Store →') +
+              '</button>' +
+            '</div>' +
+            '<div style="height:7px;background:var(--slate-100);border-radius:999px;overflow:hidden;margin:10px 0">' +
+              '<div style="height:100%;width:' + Math.min(100, Math.max(sharePct, st.total_sales > 0 ? 4 : 0)) + '%;background:var(--primary)"></div>' +
+            '</div>' +
+            '<div class="grid-kpi" style="margin-bottom:8px">' +
+              kpiHtml("Today's Sales", fmtMoney(st.today_sales || 0), "#16A34A") +
+              kpiHtml("Today's Orders", st.today_orders || 0, "#0284C7") +
+              kpiHtml("Monthly Sales", fmtMoney(st.month_sales || 0), "#0284C7") +
+              kpiHtml("All-Time Sales (" + (st.total_orders || 0) + ")", fmtMoney(st.total_sales || 0), "#0F172A") +
+            '</div>' +
+            '<div class="row-between" style="font-size:12px;color:var(--slate-700);flex-wrap:wrap;gap:6px;background:var(--slate-50);padding:8px 10px;border-radius:10px">' +
+              '<span>Pipeline: <b>' + (st.pending_count || 0) + '</b> Pending · <b>' + (st.processing_count || 0) + '</b> Washing/Ironing · <b style="color:var(--green)">' + (st.ready_count || 0) + '</b> Ready · <b>' + (st.delivered_count || 0) + '</b> Delivered</span>' +
+              '<span>Collected: <b style="color:var(--green)">' + fmtMoney(st.collected_amount || 0) + '</b> · Due: <b style="color:var(--rose)">' + fmtMoney(st.outstanding_balance || 0) + '</b></span>' +
+            '</div>' +
+          '</div>'
+        );
+      }).join("")
+    );
+  }
+
+  function renderStoreSwitcherModal() {
+    const stores = state.linkedStores || [];
+    const sum = state.allStoresSummary || {};
+    return (
+      '<div class="modal-backdrop" id="modal-store-switcher-bg">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div class="row-between" style="margin-bottom:10px">' +
+            '<div>' +
+              '<strong style="font-size:17px">🏢 Switch Store or View Chain Performance</strong>' +
+              '<div style="font-size:12px;color:var(--slate-500)">' + stores.length + ' stores linked to ' + escapeHtml(state.currentUser ? state.currentUser.mobile : '') + '</div>' +
+            '</div>' +
+            '<button class="btn btn-outline btn-sm" id="btn-close-store-switcher">✕</button>' +
+          '</div>' +
+          '<button class="btn btn-primary" id="btn-modal-all-stores" style="margin-bottom:12px">📊 View All-Stores Combined Performance (' + fmtMoney(sum.today_sales || 0) + ' Today)</button>' +
+          stores.map(st => {
+            const isCur = Number(st.id) === Number(state.shop.id);
+            return (
+              '<div class="card" style="padding:12px;margin-bottom:8px;cursor:pointer;border-color:' + (isCur ? 'var(--primary)' : 'var(--slate-200)') + ';background:' + (isCur ? '#F0F9FF' : '#fff') + '" data-switch-store="' + st.id + '">' +
+                '<div class="row-between">' +
+                  '<div>' +
+                    '<div style="font-weight:800;font-size:15px">' + (isCur ? '✓ ' : '') + escapeHtml(st.appLabel || st.name) + ' <span style="font-size:11px;color:var(--slate-500)">(' + escapeHtml(st.prefix || 'JB') + '-)</span></div>' +
+                    '<div style="font-size:12px;color:var(--slate-500);margin-top:2px">Today: <b style="color:var(--green)">' + fmtMoney(st.today_sales || 0) + '</b> (' + (st.today_orders || 0) + ' orders) · Ready: <b>' + (st.ready_count || 0) + '</b></div>' +
+                  '</div>' +
+                  '<span style="font-size:12px;font-weight:800;color:var(--primary)">' + (isCur ? 'Current' : 'Select →') + '</span>' +
+                '</div>' +
+              '</div>'
+            );
+          }).join("") +
         '</div>' +
       '</div>'
     );
@@ -945,6 +1270,7 @@
     const outstanding = state.orders.reduce((s, o) => s + o.balanceDue, 0);
 
     return (
+      renderMultiStoreBar() +
       (canRole("billing")
         ? '<button class="btn btn-green hero-cta" id="cta-new-billing" ' + (isReadOnly() ? 'disabled' : '') + '>＋ ' + escapeHtml(t("newBilling").toUpperCase()) + '</button>'
         : '') +
@@ -962,6 +1288,7 @@
         actionTileHtml("📦", t("orders"), "orders") +
         (canRole("customers") ? actionTileHtml("👥", t("customers"), "customers") : "") +
         actionTileHtml("🔍", "Order Tracking", "orders") +
+        (isMultiStoreOwner() ? actionTileHtml("🏢", "All Stores (" + state.linkedStores.length + ")", "multistore") : "") +
         (canRole("reports") ? actionTileHtml("📊", t("reports"), "reports") : "") +
         actionTileHtml("⚙️", t("settings"), "settings") +
       '</div>'
@@ -1221,9 +1548,12 @@
     const topSvcs = Object.keys(svcMap).map(k => ({ k, v: svcMap[k] })).sort((a, b) => b.v - a.v);
 
     return (
-      '<div class="row-between" style="margin-bottom:12px">' +
-        '<h2 style="margin:0;font-size:19px">Business Reports</h2>' +
-        '<button class="btn btn-primary btn-sm" id="btn-export-csv">⬇ Export CSV</button>' +
+      '<div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">' +
+        '<h2 style="margin:0;font-size:19px">Business Reports — ' + escapeHtml(state.shop.name) + '</h2>' +
+        '<div class="row">' +
+          (isMultiStoreOwner() ? '<button class="btn btn-outline btn-sm" data-goto-tab="multistore">🏢 All Stores (' + state.linkedStores.length + ')</button>' : '') +
+          '<button class="btn btn-primary btn-sm" id="btn-export-csv">⬇ Export CSV</button>' +
+        '</div>' +
       '</div>' +
       '<div class="grid-kpi">' +
         kpiHtml("1. Daily Sales", fmtMoney(dailySales), "#16A34A") +
@@ -1503,7 +1833,7 @@
           });
           const data = await res.json();
           if (res.ok && data.ok) {
-            if (state.shop.phone !== data.shop.phone) {
+            if (Number(state.shop.id) !== Number(data.shop.id) || state.shop.phone !== data.shop.phone) {
               state.orders = [];
               state.customers = [];
               state.payments = [];
@@ -1511,17 +1841,21 @@
               state.syncQueue = [];
             }
             Object.assign(state.shop, data.shop, {
+              id: Number(data.shop.id) || 0,
               name: data.shop.appLabel || data.shop.name,
               appLabel: data.shop.appLabel || data.shop.name,
               authToken: data.token,
               apiBaseUrl: base
             });
+            state.linkedStores = Array.isArray(data.linked_stores) ? data.linked_stores : [];
+            state.allStoresSummary = data.all_stores_summary || null;
             document.title = state.shop.name;
             state.currentUser = { id: data.user.id, name: data.user.name, mobile: data.user.mobile, pin: pin, role: data.user.role, active: true };
             const exIdx = state.employees.findIndex(e => e.mobile === mob);
             if (exIdx >= 0) state.employees[exIdx] = state.currentUser;
             else state.employees.unshift(state.currentUser);
             ui.tab = data.user.role === "staff" ? "orders" : "dashboard";
+            saveCurrentStoreVault();
             persist();
             render();
             tryCloudSync(false);
@@ -1565,12 +1899,14 @@
           });
           const data = await res.json();
           if (res.ok && data.ok) {
+            saveCurrentStoreVault();
             state.orders = [];
             state.customers = [];
             state.payments = [];
             state.notifications = [];
             state.syncQueue = [];
             Object.assign(state.shop, data.shop, {
+              id: Number(data.shop.id) || 0,
               name: data.shop.appLabel || data.shop.name,
               appLabel: data.shop.appLabel || data.shop.name,
               authToken: data.token,
@@ -1578,14 +1914,17 @@
               currency: "PHP",
               decimals: 2
             });
+            state.linkedStores = Array.isArray(data.linked_stores) ? data.linked_stores : [];
+            state.allStoresSummary = data.all_stores_summary || null;
             document.title = state.shop.name;
             const owner = { id: data.user.id, name: oName, mobile: mob, pin: pin, role: "owner", active: true };
             state.employees = [owner];
             state.currentUser = owner;
             ui.tab = "dashboard";
+            saveCurrentStoreVault();
             persist();
             render();
-            toast("14-Day Free Trial Activated!");
+            toast(state.linkedStores.length > 1 ? ("Added branch #" + state.linkedStores.length + " to your Owner Account!") : "14-Day Free Trial Activated!");
             return;
           } else if (res.status === 422) {
             toast(data.message || "Registration validation failed.");
@@ -1619,6 +1958,25 @@
       if (!state.shop.apiBaseUrl) toast("Set Cloud API URL in Settings to sync.");
       else tryCloudSync(true);
     };
+
+    const openSw = document.getElementById("btn-open-store-switcher");
+    if (openSw) openSw.onclick = () => { ui.showStoreSwitcherModal = true; render(); };
+
+    const closeSw = document.getElementById("btn-close-store-switcher");
+    const swBg = document.getElementById("modal-store-switcher-bg");
+    if (closeSw) closeSw.onclick = () => { ui.showStoreSwitcherModal = false; render(); };
+    if (swBg) swBg.onclick = () => { ui.showStoreSwitcherModal = false; render(); };
+
+    const modalAllStores = document.getElementById("btn-modal-all-stores");
+    if (modalAllStores) modalAllStores.onclick = () => { ui.showStoreSwitcherModal = false; ui.tab = "multistore"; render(); };
+
+    document.querySelectorAll("[data-switch-store]").forEach(el => {
+      el.onclick = () => { switchActiveStore(Number(el.getAttribute("data-switch-store")), null); };
+    });
+
+    document.querySelectorAll("[data-open-store-dashboard]").forEach(el => {
+      el.onclick = () => { switchActiveStore(Number(el.getAttribute("data-open-store-dashboard")), "dashboard"); };
+    });
 
     const ctaNew = document.getElementById("cta-new-billing");
     if (ctaNew) ctaNew.onclick = () => { ui.tab = "billing"; render(); };
@@ -1931,7 +2289,7 @@
       const u = document.getElementById("cat-new-unit").value;
       const r = Number(document.getElementById("cat-new-rate").value) || 0;
       if (!n || r <= 0) { toast("Enter garment name and rate."); return; }
-      state.catalog.push({ id: Date.now(), en: n, ar: n, svcEn: s, svcAr: s, unit: u, rate: r });
+      state.catalog.push({ id: Date.now(), en: n, svcEn: s, unit: u, rate: r });
       persist();
       render();
       toast("Added " + n);
@@ -1941,7 +2299,13 @@
     if (checkUpdBtn) checkUpdBtn.onclick = () => { checkForAppUpdate(true); };
 
     const logoutBtn = document.getElementById("btn-logout");
-    if (logoutBtn) logoutBtn.onclick = () => { state.currentUser = null; persist(); render(); };
+    if (logoutBtn) logoutBtn.onclick = () => {
+      saveCurrentStoreVault();
+      state.currentUser = null;
+      ui.showStoreSwitcherModal = false;
+      persist();
+      render();
+    };
 
     // Modal Events
     const closeRec = document.getElementById("btn-close-receipt");
