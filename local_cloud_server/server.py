@@ -479,6 +479,29 @@ def clean_display_phone(phone_val: str) -> str:
     return (phone_val or "").split("#", 1)[0].strip()
 
 
+def mobile_variants(phone_val: str) -> list[str]:
+    raw = clean_display_phone(phone_val)
+    if not raw:
+        return []
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    variants: list[str] = []
+    for cand in (raw, digits):
+        if cand and cand not in variants:
+            variants.append(cand)
+    core10 = ""
+    if len(digits) == 11 and digits.startswith("09"):
+        core10 = digits[1:]
+    elif len(digits) == 12 and digits.startswith("639"):
+        core10 = digits[2:]
+    elif len(digits) == 10 and digits.startswith("9"):
+        core10 = digits
+    if core10:
+        for cand in ("0" + core10, "+63" + core10, "63" + core10, core10):
+            if cand not in variants:
+                variants.append(cand)
+    return variants
+
+
 def serialize_shop_payload(shop: dict[str, Any]) -> dict[str, Any]:
     label = shop.get("app_label") or shop["name"]
     disp_phone = clean_display_phone(shop["phone"])
@@ -548,39 +571,91 @@ def get_accessible_shops(
     mobile: str,
     role: str,
     primary_shop_id: int,
+    user_id: int = 0,
 ) -> list[dict[str, Any]]:
     clean_mob = clean_display_phone(mobile)
+    resolved_role = (role or "owner").strip().lower()
+
+    if user_id and not clean_mob:
+        u_row = db.fetchone("SELECT mobile, role, shop_id FROM shop_users WHERE id = ?", (user_id,))
+        if u_row:
+            clean_mob = clean_display_phone(u_row["mobile"])
+            if not role:
+                resolved_role = str(u_row["role"] or "owner").lower()
+            if not primary_shop_id:
+                primary_shop_id = int(u_row["shop_id"] or 0)
+
+    prim_row = db.fetchone("SELECT * FROM shops WHERE id = ? AND is_active = 1", (primary_shop_id,)) if primary_shop_id else None
     seen_ids: set[int] = set()
     result: list[dict[str, Any]] = []
 
-    if clean_mob:
-        if role == "owner":
-            rows = db.fetchall(
-                """SELECT DISTINCT s.* FROM shops s
-                   LEFT JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
-                   WHERE s.is_active = 1 AND (s.owner_mobile = ? OR s.phone = ? OR su.mobile = ?)
-                   ORDER BY s.id ASC""",
-                (clean_mob, clean_mob, clean_mob),
-            )
-        else:
-            rows = db.fetchall(
-                """SELECT DISTINCT s.* FROM shops s
-                   JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
-                   WHERE s.is_active = 1 AND su.mobile = ?
-                   ORDER BY s.id ASC""",
-                (clean_mob,),
-            )
-        for r in rows:
-            sid = int(r["id"])
-            if sid not in seen_ids:
-                seen_ids.add(sid)
-                result.append(resolve_shop_subscription_status(db, r))
+    def add_shop_row(r: dict[str, Any] | None) -> None:
+        if not r or not r.get("is_active"):
+            return
+        sid = int(r["id"])
+        if sid not in seen_ids:
+            seen_ids.add(sid)
+            result.append(resolve_shop_subscription_status(db, r))
 
-    if primary_shop_id and primary_shop_id not in seen_ids:
-        prim = db.fetchone("SELECT * FROM shops WHERE id = ? AND is_active = 1", (primary_shop_id,))
-        if prim:
-            seen_ids.add(int(prim["id"]))
-            result.insert(0, resolve_shop_subscription_status(db, prim))
+    if resolved_role == "owner":
+        # 1. Include the entire Main Store -> Branch family tree of primary_shop_id
+        if prim_row:
+            root_id = int(prim_row.get("parent_shop_id") or prim_row["id"])
+            family_rows = db.fetchall(
+                """SELECT * FROM shops
+                   WHERE is_active = 1 AND (id = ? OR parent_shop_id = ?)
+                   ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id ASC""",
+                (root_id, root_id, root_id),
+            )
+            for fr in family_rows:
+                add_shop_row(fr)
+
+        # 2. Collect all mobile variants from user mobile + primary shop owner_mobile
+        all_variants: list[str] = []
+        for mv in mobile_variants(clean_mob):
+            if mv not in all_variants:
+                all_variants.append(mv)
+        if prim_row:
+            for mv in mobile_variants(prim_row.get("owner_mobile") or prim_row["phone"]):
+                if mv not in all_variants:
+                    all_variants.append(mv)
+
+        if all_variants:
+            ph = ",".join("?" for _ in all_variants)
+            rows = db.fetchall(
+                f"""SELECT DISTINCT s.* FROM shops s
+                    LEFT JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
+                    WHERE s.is_active = 1
+                      AND (s.owner_mobile IN ({ph}) OR s.phone IN ({ph}) OR su.mobile IN ({ph}))
+                    ORDER BY CASE WHEN s.parent_shop_id IS NULL THEN 0 ELSE 1 END, s.id ASC""",
+                tuple(all_variants) * 3,
+            )
+            for r in rows:
+                add_shop_row(r)
+                # Also include any child branches attached to any matched Main Store
+                rid = int(r.get("parent_shop_id") or r["id"])
+                kids = db.fetchall(
+                    "SELECT * FROM shops WHERE is_active = 1 AND (id = ? OR parent_shop_id = ?) ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id ASC",
+                    (rid, rid, rid),
+                )
+                for k in kids:
+                    add_shop_row(k)
+    else:
+        all_variants = mobile_variants(clean_mob)
+        if all_variants:
+            ph = ",".join("?" for _ in all_variants)
+            rows = db.fetchall(
+                f"""SELECT DISTINCT s.* FROM shops s
+                    JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
+                    WHERE s.is_active = 1 AND su.mobile IN ({ph})
+                    ORDER BY s.id ASC""",
+                tuple(all_variants),
+            )
+            for r in rows:
+                add_shop_row(r)
+
+    if prim_row:
+        add_shop_row(prim_row)
 
     return result
 
@@ -631,6 +706,8 @@ def build_linked_stores_performance(
             "id": sid,
             "name": s.get("app_label") or s["name"],
             "appLabel": s.get("app_label") or s["name"],
+            "isBranch": bool(s.get("parent_shop_id")),
+            "parentShopId": s.get("parent_shop_id"),
             "prefix": s["prefix"],
             "phone": clean_display_phone(s["phone"]),
             "ownerMobile": s.get("owner_mobile") or clean_display_phone(s["phone"]),
@@ -944,15 +1021,19 @@ def handle_http_request(
         mobile = clean_display_phone(body.get("mobile") or "")
         password = (body.get("password") or "").strip()
         req_shop_id = int(body.get("shop_id") or 0)
+        mob_list = mobile_variants(mobile)
         with db_session() as db:
-            candidates = db.fetchall("SELECT * FROM shop_users WHERE mobile = ? AND is_active = 1 ORDER BY id ASC", (mobile,))
+            if not mob_list:
+                return json_resp(401, {"ok": False, "code": "INVALID_CREDENTIALS", "message": "Invalid mobile number or password."})
+            ph = ",".join("?" for _ in mob_list)
+            candidates = db.fetchall(f"SELECT * FROM shop_users WHERE mobile IN ({ph}) AND is_active = 1 ORDER BY id ASC", tuple(mob_list))
             matched_users = [u for u in candidates if verify_password(password, u["password_hash"])]
             if not matched_users:
                 return json_resp(401, {"ok": False, "code": "INVALID_CREDENTIALS", "message": "Invalid mobile number or password."})
 
             primary_user = matched_users[0]
             role = "owner" if any(u["role"] == "owner" for u in matched_users) else primary_user["role"]
-            accessible = get_accessible_shops(db, mobile, role, int(primary_user["shop_id"]))
+            accessible = get_accessible_shops(db, primary_user["mobile"], role, int(primary_user["shop_id"]), int(primary_user["id"]))
             if not accessible:
                 return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "This shop account is suspended. Contact JB Technologies support."})
 
@@ -987,6 +1068,7 @@ def handle_http_request(
                 str(claims.get("mobile") or ""),
                 str(claims.get("role") or "owner"),
                 int(claims.get("shop_id") or 0),
+                int(claims.get("user_id") or 0),
             )
             shop = next((s for s in accessible if int(s["id"]) == target_shop_id), None)
             if not shop:
@@ -1043,15 +1125,17 @@ def handle_http_request(
     if method == "GET" and path == "/api/v1/sync/pull":
         claims = verify_token(extract_bearer(headers))
         shop_phone = headers.get("x-shop-phone") or headers.get("X-Shop-Phone") or (qs.get("shop_phone") or ["+639171234567"])[0]
+        user_mob_hint = (qs.get("user_mobile") or [""])[0]
         req_shop_id = int((qs.get("shop_id") or ["0"])[0] or 0)
         with db_session() as db:
             accessible: list[dict[str, Any]] = []
             if claims and claims.get("scope") == "shop_user":
                 accessible = get_accessible_shops(
                     db,
-                    str(claims.get("mobile") or ""),
+                    str(claims.get("mobile") or user_mob_hint or ""),
                     str(claims.get("role") or "owner"),
                     int(claims.get("shop_id") or 0),
+                    int(claims.get("user_id") or 0),
                 )
                 shop = next((s for s in accessible if int(s["id"]) == req_shop_id), None) if req_shop_id else None
                 if not shop:
@@ -1063,9 +1147,18 @@ def handle_http_request(
             else:
                 shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (req_shop_id,)) if req_shop_id else None
                 if not shop:
-                    shop = db.fetchone("SELECT * FROM shops WHERE phone = ?", (shop_phone,))
+                    variants = mobile_variants(shop_phone)
+                    if variants:
+                        ph = ",".join("?" for _ in variants)
+                        shop = db.fetchone(f"SELECT * FROM shops WHERE phone IN ({ph}) OR owner_mobile IN ({ph}) ORDER BY id ASC", tuple(variants) * 2)
                 if not shop:
                     shop = ensure_or_create_shop(db, shop_phone)
+                accessible = get_accessible_shops(
+                    db,
+                    user_mob_hint or clean_display_phone(shop.get("owner_mobile") or shop["phone"]),
+                    "owner",
+                    int(shop["id"]),
+                )
             if not shop["is_active"]:
                 return json_resp(403, {"ok": False, "code": "SHOP_SUSPENDED", "message": "Shop account suspended by JB Technologies Admin."})
             shop = resolve_shop_subscription_status(db, shop)
@@ -1628,15 +1721,27 @@ def handle_http_request(
                     prefix=prefix, plan_code=plan_code, parent_shop_id=root_main_id,
                 )
 
+                # Copy all active owner logins from Main Store onto the new branch as well
+                main_owners = db.fetchall(
+                    "SELECT name, mobile, password_hash FROM shop_users WHERE shop_id = ? AND role = 'owner' AND is_active = 1",
+                    (root_main_id,),
+                )
+                now = utc_now_iso()
+                for mo in main_owners:
+                    db.execute(
+                        """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
+                           VALUES (?, ?, ?, ?, 'owner', 1, ?)
+                           ON CONFLICT (shop_id, mobile) DO UPDATE SET is_active = 1, role = 'owner'""",
+                        (new_shop["id"], mo["name"], mo["mobile"], mo["password_hash"], now),
+                    )
                 existing_owner = db.fetchone(
                     "SELECT password_hash FROM shop_users WHERE mobile = ? AND is_active = 1 ORDER BY id ASC",
                     (owner_mob,),
                 ) or db.fetchone(
                     "SELECT password_hash FROM shop_users WHERE shop_id = ? AND role = 'owner' ORDER BY id ASC",
-                    (parent_shop_id,),
+                    (root_main_id,),
                 )
                 pw_hash = (existing_owner or {}).get("password_hash") or hash_password("1234")
-                now = utc_now_iso()
                 db.execute(
                     """INSERT INTO shop_users (shop_id, name, mobile, password_hash, role, is_active, created_at)
                        VALUES (?, ?, ?, ?, 'owner', 1, ?)

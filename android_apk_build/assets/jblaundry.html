@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 8 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.8" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 9 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.9" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -642,8 +642,12 @@
   let syncInFlight = false;
   let syncFollowUpNeeded = false;
 
+  function isOwnerRole() {
+    return !!(state.currentUser && state.currentUser.role === "owner");
+  }
+
   function isMultiStoreOwner() {
-    return !!(state.currentUser && state.currentUser.role === "owner" && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
+    return !!(isOwnerRole() && Array.isArray(state.linkedStores) && state.linkedStores.length > 1);
   }
 
   function saveCurrentStoreVault() {
@@ -714,7 +718,7 @@
     render();
 
     try {
-      const res = await apiFetch(base + "/auth/switch-store", {
+      let res = await apiFetch(base + "/auth/switch-store", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -723,6 +727,12 @@
         },
         body: JSON.stringify({ shop_id: nextId })
       });
+      if (!res.ok) {
+        const mobHint = state.currentUser && state.currentUser.mobile ? state.currentUser.mobile : "";
+        res = await apiFetch(base + "/sync/pull?shop_id=" + nextId + "&shop_phone=" + encodeURIComponent(state.shop.phone || "") + "&user_mobile=" + encodeURIComponent(mobHint) + "&t=" + Date.now(), {
+          headers: { "Accept": "application/json" }
+        });
+      }
       if (res.ok) {
         const data = await res.json();
         if (data.ok && data.shop) {
@@ -876,7 +886,8 @@
       };
       if (state.shop.authToken) pullHeaders["Authorization"] = "Bearer " + state.shop.authToken;
 
-      const pullRes = await apiFetch(base + "/sync/pull?shop_phone=" + encodeURIComponent(state.shop.phone || "+639171234567") + "&shop_id=" + (Number(state.shop.id) || 0) + "&t=" + Date.now(), {
+      const userMobParam = state.currentUser && state.currentUser.mobile ? ("&user_mobile=" + encodeURIComponent(state.currentUser.mobile)) : "";
+      const pullRes = await apiFetch(base + "/sync/pull?shop_phone=" + encodeURIComponent(state.shop.phone || "+639171234567") + "&shop_id=" + (Number(state.shop.id) || 0) + userMobParam + "&t=" + Date.now(), {
         headers: pullHeaders
       });
 
@@ -1326,14 +1337,15 @@
     else if (ui.tab === "settings") bodyHtml = renderSettings();
 
     const pendingQ = state.syncQueue.length;
-    const multiOwner = isMultiStoreOwner();
+    const ownerRole = isOwnerRole();
+    const storeCount = Array.isArray(state.linkedStores) && state.linkedStores.length > 0 ? state.linkedStores.length : 1;
 
     root.innerHTML =
       '<div class="topbar">' +
         '<div style="min-width:0;flex:1">' +
           '<div class="topbar-title" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
             '<span>' + escapeHtml(state.shop.name) + '</span>' +
-            (multiOwner ? '<button class="pill pill-lang" id="btn-open-store-switcher" style="font-size:11px;padding:3px 9px">🏢 ' + state.linkedStores.length + ' Stores ▾</button>' : '') +
+            (ownerRole ? '<button class="pill pill-lang" id="btn-open-store-switcher" style="font-size:11px;padding:4px 10px;background:rgba(255,255,255,0.24)">🏢 ' + (storeCount > 1 ? ('Switch Store (' + storeCount + ') ▾') : 'Stores ▾') + '</button>' : '') +
           '</div>' +
           '<div class="topbar-sub">' + escapeHtml(state.currentUser.name) + ' · ' + escapeHtml(state.currentUser.role.toUpperCase()) + ' · ' + escapeHtml(state.shop.prefix || 'JB') + '- · PhP (₱) · v' + escapeHtml(getInstalledVersionName()) + '</div>' +
         '</div>' +
@@ -1414,8 +1426,9 @@
         '<div class="chips" style="margin:8px 0 0">' +
           state.linkedStores.map(st => {
             const active = Number(st.id) === Number(state.shop.id) && ui.tab !== "multistore";
+            const tag = st.isBranch ? '↳ ' : '🏢 ';
             return '<button class="chip ' + (active ? 'active' : '') + '" data-switch-store="' + st.id + '">' +
-              (active ? '✓ ' : '') + escapeHtml(st.appLabel || st.name) + ' (' + fmtMoney(st.today_sales || 0) + ')' +
+              (active ? '✓ ' : tag) + escapeHtml(st.appLabel || st.name) + ' (' + fmtMoney(st.today_sales || 0) + ')' +
             '</button>';
           }).join("") +
         '</div>' +
@@ -1522,33 +1535,48 @@
   }
 
   function renderStoreSwitcherModal() {
-    const stores = state.linkedStores || [];
+    const stores = (Array.isArray(state.linkedStores) && state.linkedStores.length > 0)
+      ? state.linkedStores
+      : [{
+          id: state.shop.id || 1,
+          name: state.shop.name,
+          appLabel: state.shop.name,
+          isBranch: false,
+          prefix: state.shop.prefix || "JB",
+          today_sales: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
+          today_orders: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).length,
+          ready_count: state.orders.filter(o => o.stage === "ready").length
+        }];
     const sum = state.allStoresSummary || {};
     return (
       '<div class="modal-backdrop" id="modal-store-switcher-bg">' +
         '<div class="modal" onclick="event.stopPropagation()">' +
           '<div class="row-between" style="margin-bottom:10px">' +
             '<div>' +
-              '<strong style="font-size:17px">🏢 Switch Store or View Chain Performance</strong>' +
-              '<div style="font-size:12px;color:var(--slate-500)">' + stores.length + ' stores linked to ' + escapeHtml(state.currentUser ? state.currentUser.mobile : '') + '</div>' +
+              '<strong style="font-size:17px">🏢 Switch Store & Branch Performance</strong>' +
+              '<div style="font-size:12px;color:var(--slate-500)">' + stores.length + (stores.length === 1 ? ' store' : ' stores') + ' linked to ' + escapeHtml(state.currentUser ? state.currentUser.mobile : '') + '</div>' +
             '</div>' +
             '<button class="btn btn-outline btn-sm" id="btn-close-store-switcher">✕</button>' +
           '</div>' +
-          '<button class="btn btn-primary" id="btn-modal-all-stores" style="margin-bottom:12px">📊 View All-Stores Combined Performance (' + fmtMoney(sum.today_sales || 0) + ' Today)</button>' +
+          '<button class="btn btn-primary" id="btn-modal-all-stores" style="margin-bottom:10px">📊 View All-Stores Combined Performance (' + fmtMoney(sum.today_sales || 0) + ' Today)</button>' +
+          '<button class="btn btn-outline btn-sm" id="btn-refresh-linked-stores" style="width:100%;margin-bottom:12px">🔄 Sync Latest Branches from Admin Panel</button>' +
           stores.map(st => {
             const isCur = Number(st.id) === Number(state.shop.id);
+            const roleBadge = st.isBranch ? '↳ Branch' : '🏢 Main Store';
             return (
-              '<div class="card" style="padding:12px;margin-bottom:8px;cursor:pointer;border-color:' + (isCur ? 'var(--primary)' : 'var(--slate-200)') + ';background:' + (isCur ? '#F0F9FF' : '#fff') + '" data-switch-store="' + st.id + '">' +
+              '<div class="card" style="padding:12px;margin-bottom:8px;cursor:pointer;border-color:' + (isCur ? 'var(--primary)' : 'var(--slate-200)') + ';background:' + (isCur ? '#F0F9FF' : '#fff') + (st.isBranch ? ';margin-left:14px;border-left:4px solid var(--primary)' : '') + '" data-switch-store="' + st.id + '">' +
                 '<div class="row-between">' +
                   '<div>' +
+                    '<div style="font-size:10px;font-weight:800;color:var(--primary);text-transform:uppercase">' + roleBadge + '</div>' +
                     '<div style="font-weight:800;font-size:15px">' + (isCur ? '✓ ' : '') + escapeHtml(st.appLabel || st.name) + ' <span style="font-size:11px;color:var(--slate-500)">(' + escapeHtml(st.prefix || 'JB') + '-)</span></div>' +
                     '<div style="font-size:12px;color:var(--slate-500);margin-top:2px">Today: <b style="color:var(--green)">' + fmtMoney(st.today_sales || 0) + '</b> (' + (st.today_orders || 0) + ' orders) · Ready: <b>' + (st.ready_count || 0) + '</b></div>' +
                   '</div>' +
-                  '<span style="font-size:12px;font-weight:800;color:var(--primary)">' + (isCur ? 'Current' : 'Select →') + '</span>' +
+                  '<span style="font-size:12px;font-weight:800;color:var(--primary)">' + (isCur ? 'Current' : 'Switch →') + '</span>' +
                 '</div>' +
               '</div>'
             );
           }).join("") +
+          (stores.length <= 1 ? '<div style="font-size:11px;color:var(--slate-500);text-align:center;margin-top:6px">Add branches under this Main Store in the Admin Panel (＋ Add Branch) and they will appear here automatically.</div>' : '') +
         '</div>' +
       '</div>'
     );
@@ -1583,7 +1611,7 @@
         actionTileHtml("📦", t("orders"), "orders") +
         (canRole("customers") ? actionTileHtml("👥", t("customers"), "customers") : "") +
         actionTileHtml("🔍", "Order Tracking", "orders") +
-        (isMultiStoreOwner() ? actionTileHtml("🏢", "All Stores (" + state.linkedStores.length + ")", "multistore") : "") +
+        (isOwnerRole() ? actionTileHtml("🏢", (state.linkedStores && state.linkedStores.length > 1 ? ("Stores (" + state.linkedStores.length + ")") : "Stores & Branches"), "multistore") : "") +
         (canRole("reports") ? actionTileHtml("📊", t("reports"), "reports") : "") +
         actionTileHtml("⚙️", t("settings"), "settings") +
       '</div>'
@@ -2264,6 +2292,9 @@
 
     const modalAllStores = document.getElementById("btn-modal-all-stores");
     if (modalAllStores) modalAllStores.onclick = () => { ui.showStoreSwitcherModal = false; ui.tab = "multistore"; render(); };
+
+    const refStoresBtn = document.getElementById("btn-refresh-linked-stores");
+    if (refStoresBtn) refStoresBtn.onclick = () => { tryCloudSync(true); };
 
     document.querySelectorAll("[data-switch-store]").forEach(el => {
       el.onclick = () => { switchActiveStore(Number(el.getAttribute("data-switch-store")), null); };
