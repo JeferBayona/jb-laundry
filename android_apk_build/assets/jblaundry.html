@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 13 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.13" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 14 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.14" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -2597,9 +2597,14 @@
           '</span>' +
         '</div>' +
         (onApk && simSupported && !simPerm ? (
-          '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:11px;padding:10px 12px;font-size:12px;font-weight:700;margin-top:10px">' +
-            'Tap below once to allow LaundryExpress POS to send automatic background SMS using your phone\'s SIM card (so you never have to tap Send manually):' +
-            '<button class="btn btn-primary btn-sm" id="btn-grant-sim-sms" style="margin-top:8px;width:100%">🔓 Enable Automatic Background SIM SMS</button>' +
+          '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:11px;padding:10px 12px;font-size:12px;line-height:1.45;margin-top:10px">' +
+            '<div style="font-weight:800;margin-bottom:4px">🔓 1-Time Android 13/14/15 SMS Unlock (if phone says "Permission denied / Restricted setting"):</div>' +
+            '<div>1. Tap <b>Open App Info</b> below → tap <b>⋮ (3-dots top-right)</b> or scroll down → tap <b>Allow restricted settings</b>.</div>' +
+            '<div>2. Tap <b>Permissions → SMS → Allow</b>, then return here!</div>' +
+            '<div class="row" style="margin-top:8px;flex-wrap:wrap">' +
+              '<button class="btn btn-primary btn-sm" id="btn-grant-sim-sms" style="flex:1;min-width:160px">🔓 Request SMS Permission</button>' +
+              '<button class="btn btn-outline btn-sm" id="btn-open-app-info-sms" style="flex:1;min-width:160px;background:#fff">⚙️ Open App Info</button>' +
+            '</div>' +
           '</div>'
         ) : '') +
         '<div style="margin-top:10px;display:grid;gap:8px;font-size:13px">' +
@@ -3327,6 +3332,12 @@
     if (grantSimBtn) grantSimBtn.onclick = () => {
       if (window.JBAndroid && window.JBAndroid.requestSimSmsPermission) {
         window.JBAndroid.requestSimSmsPermission();
+      }
+    };
+    const openAppInfoBtn = document.getElementById("btn-open-app-info-sms");
+    if (openAppInfoBtn) openAppInfoBtn.onclick = () => {
+      if (window.JBAndroid && window.JBAndroid.openAppPermissionSettings) {
+        window.JBAndroid.openAppPermissionSettings();
       }
     };
     const chkSimMaster = document.getElementById("set-auto-sim-master");

@@ -194,6 +194,82 @@ public class MainActivity extends Activity {
 
         triggerNativeOtaCheck(false);
         notifyJsNetworkOnline();
+
+        // Automatically detect if user just enabled SMS permission in App Info ("Allow restricted settings" -> Permissions -> SMS -> Allow)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            boolean smsGranted = checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
+            notifyJsSmsPermissionChanged(smsGranted);
+            if (smsGranted && !pendingSmsQueue.isEmpty()) {
+                Toast.makeText(this, "Free Background SIM Auto-SMS unlocked! Sending queued SMS...", Toast.LENGTH_SHORT).show();
+                PendingSmsItem item;
+                while ((item = pendingSmsQueue.poll()) != null) {
+                    dispatchDirectSimSms(item.reqId, item.phone, item.message);
+                }
+            }
+        }
+    }
+
+    private void openAppInfoSettingsInternal() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    intent.setData(Uri.fromParts("package", getPackageName(), null));
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Open Phone Settings -> Apps -> LaundryExpress POS -> Permissions -> SMS.", Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    private void drainQueueToSmsComposerFallback() {
+        PendingSmsItem item;
+        boolean openedFirst = false;
+        while ((item = pendingSmsQueue.poll()) != null) {
+            if (!openedFirst) {
+                openSmsComposerInternal(item.phone, item.message);
+                openedFirst = true;
+            }
+            notifyJsSmsResult(item.reqId, false, true, "opened_composer_fallback", "SMS permission restricted");
+        }
+    }
+
+    private void showRestrictedSmsGuideDialog() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing()) return;
+                String guide =
+                        "Android 13/14/15 blocks SMS for direct-installed apps until you unlock Restricted Settings once:\n\n" +
+                        "1. Tap \"Open App Info\" below.\n" +
+                        "2. Tap the ⋮ (3-dots menu) at the top-right corner of App Info (or scroll to the bottom) and tap \"Allow restricted settings\".\n" +
+                        "   (Tip: If ⋮ is not visible yet, tap Permissions -> SMS first, tap OK, go back 1 screen to App Info, then tap ⋮ at the top-right.)\n" +
+                        "3. Tap Permissions -> SMS -> Allow, then press Back to return here!";
+
+                AlertDialog.Builder b = new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Unlock Free Auto-SMS (1-Time Setup)")
+                        .setMessage(guide)
+                        .setPositiveButton("Open App Info", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                openAppInfoSettingsInternal();
+                            }
+                        });
+                if (!pendingSmsQueue.isEmpty()) {
+                    b.setNegativeButton("Use SMS App Now", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            drainQueueToSmsComposerFallback();
+                        }
+                    });
+                } else {
+                    b.setNegativeButton("Close", null);
+                }
+                b.show();
+            }
+        });
     }
 
     private void notifyJsSmsResult(final String reqId, final boolean ok, final boolean fallbackOpened, final String statusLabel, final String errorMsg) {
@@ -352,16 +428,7 @@ public class MainActivity extends Activity {
                     dispatchDirectSimSms(item.reqId, item.phone, item.message);
                 }
             } else {
-                Toast.makeText(this, "Auto-SMS permission denied — opening SMS app instead.", Toast.LENGTH_LONG).show();
-                PendingSmsItem item;
-                boolean openedFirst = false;
-                while ((item = pendingSmsQueue.poll()) != null) {
-                    if (!openedFirst) {
-                        openSmsComposerInternal(item.phone, item.message);
-                        openedFirst = true;
-                    }
-                    notifyJsSmsResult(item.reqId, false, true, "opened_composer_fallback", "SMS permission not granted");
-                }
+                showRestrictedSmsGuideDialog();
             }
         }
     }
@@ -917,6 +984,11 @@ public class MainActivity extends Activity {
                 return checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
             }
             return true;
+        }
+
+        @JavascriptInterface
+        public void openAppPermissionSettings() {
+            openAppInfoSettingsInternal();
         }
 
         @JavascriptInterface
