@@ -363,16 +363,25 @@ def init_db() -> None:
         db.execute("UPDATE shops SET app_label = name WHERE app_label IS NULL OR app_label = ''")
         db.execute("UPDATE shops SET owner_mobile = phone WHERE owner_mobile IS NULL OR owner_mobile = ''")
 
-        # Auto-backfill parent_shop_id so additional stores under the same owner mobile nest under their Main Store
+        # Auto-backfill clean owner_mobile & parent_shop_id so additional stores under the same owner nest under their Main Store
         all_existing_shops = db.fetchall("SELECT id, phone, owner_mobile, parent_shop_id FROM shops ORDER BY id ASC")
         first_main_by_owner: dict[str, int] = {}
         for sh in all_existing_shops:
             om_key = (sh.get("owner_mobile") or sh["phone"] or "").split("#", 1)[0].strip()
             sid_val = int(sh["id"])
-            if om_key not in first_main_by_owner:
-                first_main_by_owner[om_key] = sid_val
+            if sh.get("owner_mobile") != om_key and om_key:
+                db.execute("UPDATE shops SET owner_mobile = ? WHERE id = ?", (om_key, sid_val))
+            norm_list = mobile_variants(om_key)
+            matched_main_id = None
+            for nv in norm_list:
+                if nv in first_main_by_owner:
+                    matched_main_id = first_main_by_owner[nv]
+                    break
+            if matched_main_id is None:
+                for nv in (norm_list or [om_key]):
+                    first_main_by_owner[nv] = sid_val
             elif sh.get("parent_shop_id") is None:
-                db.execute("UPDATE shops SET parent_shop_id = ? WHERE id = ?", (first_main_by_owner[om_key], sid_val))
+                db.execute("UPDATE shops SET parent_shop_id = ? WHERE id = ?", (matched_main_id, sid_val))
 
         db.execute(
             """INSERT INTO plans (code, name, monthly_omr, annual_omr, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota)
@@ -602,10 +611,8 @@ def get_accessible_shops(
         if prim_row:
             root_id = int(prim_row.get("parent_shop_id") or prim_row["id"])
             family_rows = db.fetchall(
-                """SELECT * FROM shops
-                   WHERE is_active = 1 AND (id = ? OR parent_shop_id = ?)
-                   ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id ASC""",
-                (root_id, root_id, root_id),
+                "SELECT * FROM shops WHERE is_active = 1 AND (id = ? OR parent_shop_id = ?) ORDER BY id ASC",
+                (root_id, root_id),
             )
             for fr in family_rows:
                 add_shop_row(fr)
@@ -623,11 +630,17 @@ def get_accessible_shops(
         if all_variants:
             ph = ",".join("?" for _ in all_variants)
             rows = db.fetchall(
-                f"""SELECT DISTINCT s.* FROM shops s
-                    LEFT JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
+                f"""SELECT * FROM shops s
                     WHERE s.is_active = 1
-                      AND (s.owner_mobile IN ({ph}) OR s.phone IN ({ph}) OR su.mobile IN ({ph}))
-                    ORDER BY CASE WHEN s.parent_shop_id IS NULL THEN 0 ELSE 1 END, s.id ASC""",
+                      AND (
+                        s.owner_mobile IN ({ph})
+                        OR s.phone IN ({ph})
+                        OR EXISTS (
+                          SELECT 1 FROM shop_users su
+                          WHERE su.shop_id = s.id AND su.is_active = 1 AND su.mobile IN ({ph})
+                        )
+                      )
+                    ORDER BY s.id ASC""",
                 tuple(all_variants) * 3,
             )
             for r in rows:
@@ -635,8 +648,8 @@ def get_accessible_shops(
                 # Also include any child branches attached to any matched Main Store
                 rid = int(r.get("parent_shop_id") or r["id"])
                 kids = db.fetchall(
-                    "SELECT * FROM shops WHERE is_active = 1 AND (id = ? OR parent_shop_id = ?) ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id ASC",
-                    (rid, rid, rid),
+                    "SELECT * FROM shops WHERE is_active = 1 AND (id = ? OR parent_shop_id = ?) ORDER BY id ASC",
+                    (rid, rid),
                 )
                 for k in kids:
                     add_shop_row(k)
@@ -645,9 +658,12 @@ def get_accessible_shops(
         if all_variants:
             ph = ",".join("?" for _ in all_variants)
             rows = db.fetchall(
-                f"""SELECT DISTINCT s.* FROM shops s
-                    JOIN shop_users su ON su.shop_id = s.id AND su.is_active = 1
-                    WHERE s.is_active = 1 AND su.mobile IN ({ph})
+                f"""SELECT * FROM shops s
+                    WHERE s.is_active = 1
+                      AND EXISTS (
+                        SELECT 1 FROM shop_users su
+                        WHERE su.shop_id = s.id AND su.is_active = 1 AND su.mobile IN ({ph})
+                      )
                     ORDER BY s.id ASC""",
                 tuple(all_variants),
             )
@@ -657,6 +673,8 @@ def get_accessible_shops(
     if prim_row:
         add_shop_row(prim_row)
 
+    # Sort Main Stores before Branches deterministically in Python (100% PostgreSQL & SQLite compatible)
+    result.sort(key=lambda x: (1 if x.get("parent_shop_id") else 0, int(x["id"])))
     return result
 
 
@@ -1146,6 +1164,21 @@ def handle_http_request(
                     return json_resp(403, {"ok": False, "code": "SHOP_DELETED", "message": "This store has been removed by the Administrator."})
             else:
                 shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (req_shop_id,)) if req_shop_id else None
+                if not shop and user_mob_hint:
+                    u_vars = mobile_variants(user_mob_hint)
+                    if u_vars:
+                        uph = ",".join("?" for _ in u_vars)
+                        shop = db.fetchone(
+                            f"""SELECT * FROM shops s
+                                WHERE s.is_active = 1
+                                  AND (
+                                    s.owner_mobile IN ({uph})
+                                    OR s.phone IN ({uph})
+                                    OR EXISTS (SELECT 1 FROM shop_users su WHERE su.shop_id = s.id AND su.is_active = 1 AND su.mobile IN ({uph}))
+                                  )
+                                ORDER BY s.id ASC""",
+                            tuple(u_vars) * 3,
+                        )
                 if not shop:
                     variants = mobile_variants(shop_phone)
                     if variants:
