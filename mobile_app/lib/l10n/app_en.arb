@@ -1,10 +1,10 @@
 {
   "@@locale": "en",
-  "appTitle": "JB Laundry",
+  "appTitle": "LaundryExpress POS",
   "@appTitle": { "description": "Application brand title" },
   "appTagline": "Simple Billing. Smart Tracking. Better Business.",
-  "@appTagline": { "description": "JB Laundry product slogan" },
-  "loginTitle": "Sign In to JB Laundry",
+  "@appTagline": { "description": "LaundryExpress POS product slogan" },
+  "loginTitle": "Sign In to LaundryExpress POS",
   "@loginTitle": { "description": "Login screen heading" },
   "registerShopTitle": "Register New Laundry Shop",
   "@registerShopTitle": { "description": "Shop onboarding title" },

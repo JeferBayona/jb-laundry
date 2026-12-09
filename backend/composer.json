@@ -1,7 +1,7 @@
 {
     "name": "jb-technologies/jb-laundry-backend",
     "type": "project",
-    "description": "JB Laundry Multi-Tenant SaaS Cloud Backend, WhatsApp/SMS Engine, Offline Sync API & Admin Portal",
+    "description": "LaundryExpress POS Multi-Tenant SaaS Cloud Backend, WhatsApp/SMS Engine, Offline Sync API & Admin Portal",
     "keywords": ["laundry", "pos", "saas", "laravel", "whatsapp-cloud-api", "offline-sync"],
     "license": "proprietary",
     "require": {

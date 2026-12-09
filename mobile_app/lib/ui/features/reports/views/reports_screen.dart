@@ -262,7 +262,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
     }
     await Share.share(
       csv.toString(),
-      subject: 'JB Laundry Historical Invoices Export',
+      subject: 'LaundryExpress POS Historical Invoices Export',
     );
   }
 }

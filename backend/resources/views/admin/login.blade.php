@@ -3,13 +3,13 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Admin Sign In — JB Laundry SaaS</title>
+    <title>Admin Sign In — LaundryExpress POS SaaS</title>
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-slate-900 min-h-screen flex items-center justify-center p-4">
     <div class="bg-white rounded-2xl shadow-xl w-full max-w-md p-8">
         <div class="text-xs font-bold uppercase tracking-wider text-sky-600">JB Technologies LLC</div>
-        <h1 class="text-2xl font-bold text-slate-900 mt-1">JB Laundry Admin Portal</h1>
+        <h1 class="text-2xl font-bold text-slate-900 mt-1">LaundryExpress POS Admin Portal</h1>
         <p class="text-sm text-slate-500 mt-1">Authorized SaaS platform administrators only.</p>
 
         @if ($errors->any())

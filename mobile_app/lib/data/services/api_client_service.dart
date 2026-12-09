@@ -20,7 +20,7 @@ class ApiException implements Exception {
   String toString() => 'ApiException($statusCode, $code): $message';
 }
 
-/// Encrypted HTTPS REST client for JB Laundry Cloud Backend.
+/// Encrypted HTTPS REST client for LaundryExpress POS Cloud Backend.
 /// Note: WhatsApp & SMS API keys live strictly on the backend and are NEVER stored or hardcoded here.
 class ApiClientService {
   ApiClientService({

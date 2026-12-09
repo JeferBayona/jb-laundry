@@ -295,7 +295,7 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    Toast.makeText(MainActivity.this, "Checking JB Laundry Cloud for updates...", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "Checking LaundryExpress POS Cloud for updates...", Toast.LENGTH_SHORT).show();
                 }
             });
         }
@@ -383,7 +383,7 @@ public class MainActivity extends Activity {
                 AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this);
                 builder.setTitle("New Update Available (v" + remoteName + ")");
                 builder.setMessage(
-                        "A new JB Laundry update (Build #" + remoteCode + ") is ready to install!\n\n" +
+                        "A new LaundryExpress POS update (Build #" + remoteCode + ") is ready to install!\n\n" +
                         "What's New:\n" + notes + "\n\n" +
                         "All your laundry orders, customers, and login stay safely saved."
                 );
@@ -421,7 +421,7 @@ public class MainActivity extends Activity {
                 public void run() {
                     new AlertDialog.Builder(MainActivity.this)
                             .setTitle("Allow One-Time Auto-Update Permission")
-                            .setMessage("Tap 'Allow' on the next screen to let JB Laundry install updates automatically inside the app, then press Back — your update will install right away!")
+                            .setMessage("Tap 'Allow' on the next screen to let LaundryExpress POS install updates automatically inside the app, then press Back — your update will install right away!")
                             .setCancelable(true)
                             .setPositiveButton("Continue", new DialogInterface.OnClickListener() {
                                 @Override
@@ -455,8 +455,8 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 final ProgressDialog progress = new ProgressDialog(MainActivity.this);
-                progress.setTitle("Updating JB Laundry (v" + versionName + ")");
-                progress.setMessage("Downloading update from JB Cloud...");
+                progress.setTitle("Updating LaundryExpress POS (v" + versionName + ")");
+                progress.setMessage("Downloading update from LaundryExpress POS Cloud...");
                 progress.setIndeterminate(false);
                 progress.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
                 progress.setMax(100);
@@ -486,7 +486,7 @@ public class MainActivity extends Activity {
                             int totalLen = conn.getContentLength();
                             File exportDir = new File(getCacheDir(), "exports");
                             if (!exportDir.exists()) exportDir.mkdirs();
-                            final File outApk = new File(exportDir, "JBLaundry-update.apk");
+                            final File outApk = new File(exportDir, "LaundryExpressPOS-update.apk");
                             if (outApk.exists()) outApk.delete();
 
                             InputStream is = conn.getInputStream();
@@ -524,7 +524,7 @@ public class MainActivity extends Activity {
                                 throw new Exception("Downloaded package incomplete");
                             }
 
-                            final Uri apkUri = Uri.parse("content://" + ExportFileProvider.AUTHORITY + "/JBLaundry-update.apk");
+                            final Uri apkUri = Uri.parse("content://" + ExportFileProvider.AUTHORITY + "/LaundryExpressPOS-update.apk");
                             runOnUiThread(new Runnable() {
                                 @Override
                                 public void run() {
@@ -532,7 +532,7 @@ public class MainActivity extends Activity {
                                     try {
                                         Intent install = new Intent(Intent.ACTION_VIEW);
                                         install.setDataAndType(apkUri, "application/vnd.android.package-archive");
-                                        install.setClipData(ClipData.newRawUri("JBLaundry-update.apk", apkUri));
+                                        install.setClipData(ClipData.newRawUri("LaundryExpressPOS-update.apk", apkUri));
                                         install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                                         install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                                         startActivity(install);
@@ -688,7 +688,7 @@ public class MainActivity extends Activity {
                     try {
                         PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
                         if (printManager != null && webView != null) {
-                            String cleanName = (jobName == null || jobName.isEmpty()) ? "JB_Laundry_Receipt" : jobName;
+                            String cleanName = (jobName == null || jobName.isEmpty()) ? "LaundryExpress_POS_Receipt" : jobName;
                             PrintDocumentAdapter adapter = webView.createPrintDocumentAdapter(cleanName);
                             PrintAttributes attrs = new PrintAttributes.Builder()
                                     .setMediaSize(PrintAttributes.MediaSize.ISO_A7)

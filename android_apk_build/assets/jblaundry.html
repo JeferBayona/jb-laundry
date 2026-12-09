@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>JB Laundry</title>
+<title>LaundryExpress POS</title>
 <style>
   :root {
     --primary: #0284C7;
@@ -159,15 +159,15 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 7 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.7" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 8 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.8" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
 
   const I18N = {
     en: {
-      brand: "JB Laundry",
+      brand: "LaundryExpress POS",
       tagline: "Simple Billing. Smart Tracking. Better Business.",
       signIn: "Sign In",
       registerShop: "Register New Shop",
@@ -221,7 +221,7 @@
       currentUser: null,
       shop: {
         id: 0,
-        name: "JB Laundry",
+        name: "LaundryExpress POS",
         appLabel: "",
         prefix: "JB",
         nextSeq: 1001,
@@ -291,8 +291,9 @@
         if (JB_BUILD_CONFIG.productionSaasMode) {
           merged.shop.apiBaseUrl = JB_BUILD_CONFIG.lockedCloudApiUrl;
         }
-        if (merged.shop.name === "JB Laundry Express" && !merged.shop.appLabel) {
-          merged.shop.name = "JB Laundry";
+        if ((merged.shop.name === "JB Laundry Express" || merged.shop.name === "JB Laundry") && (!merged.shop.appLabel || merged.shop.appLabel === "JB Laundry" || merged.shop.appLabel === "JB Laundry Express")) {
+          merged.shop.name = "LaundryExpress POS";
+          if (merged.shop.appLabel) merged.shop.appLabel = "LaundryExpress POS";
         }
         if (!Array.isArray(merged.catalog) || merged.catalog.some(it => it && (/[\u0600-\u06FF]/.test(JSON.stringify(it)) || it.en === "Dishdasha"))) {
           merged.catalog = DEFAULT_CATALOG;
@@ -622,7 +623,7 @@
     try {
       const origin = getServerOrigin();
       if (!origin) return;
-      if (manualCheck) toast("Checking for JB Laundry updates...");
+      if (manualCheck) toast("Checking for LaundryExpress POS updates...");
       const res = await apiFetch(origin + "/api/v1/app-version?t=" + Date.now(), { headers: { "Accept": "application/json" } });
       if (res.ok) {
         const rel = await res.json();
@@ -864,7 +865,7 @@
           state.orders.forEach(ord => { if (ord) ord.synced = true; });
           saveCurrentStoreVault();
           changed = true;
-          if (manualTrigger) toast("Synced with JB Laundry Cloud!");
+          if (manualTrigger) toast("Synced with LaundryExpress POS Cloud!");
         }
       }
 
@@ -1384,7 +1385,7 @@
             ) : '') +
             '<button class="btn btn-outline" id="btn-switch-reg" style="margin-top:10px">' + escapeHtml(t("registerShop")) + '</button>'
           ) : (
-            '<div class="field"><label>Laundry Shop / Branch Name</label><input class="input" id="reg-shop" placeholder="e.g. JB FreshSpin Laundry - Branch 2"></div>' +
+            '<div class="field"><label>Laundry Shop / Branch Name</label><input class="input" id="reg-shop" placeholder="e.g. FreshSpin Laundry - Branch 2"></div>' +
             '<div class="field"><label>Owner Full Name</label><input class="input" id="reg-owner" placeholder="Owner Name"></div>' +
             '<div class="field"><label>Owner Mobile Number</label><input class="input" id="reg-mobile" type="tel" placeholder="e.g. 09171234567"></div>' +
             '<div class="field"><label>PIN / Password</label><input class="input" id="reg-pin" type="password" value="1234"></div>' +
@@ -1909,7 +1910,7 @@
         (isOwner ? '<button class="btn btn-primary btn-sm" id="btn-save-shop-settings">Save Shop Settings</button>' : '') +
       '</div>' +
       '<div class="card">' +
-        '<strong>JB Laundry SaaS Subscription (PhP ₱)</strong>' +
+        '<strong>LaundryExpress POS SaaS Subscription (PhP ₱)</strong>' +
         '<div style="font-size:13px;margin:6px 0">Current Plan: <b>' + escapeHtml(state.shop.subscriptionPlan) + '</b> · Status: <b>' + escapeHtml(state.shop.subscriptionStatus.toUpperCase()) + '</b>' + (state.shop.expiresAt ? ' · Expires: <b>' + escapeHtml(state.shop.expiresAt) + '</b>' : '') + '</div>' +
         '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">' + escapeHtml(planSummary) + '</div>' +
         (isOwner && !JB_BUILD_CONFIG.productionSaasMode ? (
@@ -2034,7 +2035,7 @@
     return (
       '<div class="modal-backdrop" style="z-index:120">' +
         '<div class="modal" onclick="event.stopPropagation()">' +
-          '<div style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:0.8px">JB LAUNDRY AUTO-UPDATE</div>' +
+          '<div style="font-size:11px;font-weight:800;color:var(--primary);letter-spacing:0.8px">LAUNDRYEXPRESS POS AUTO-UPDATE</div>' +
           '<h2 style="margin:6px 0 4px;font-size:20px">🚀 New Update Available (v' + escapeHtml(upd.version_name) + ')</h2>' +
           '<div style="font-size:12px;color:var(--slate-500);margin-bottom:12px">Current: v' + escapeHtml(JB_BUILD_CONFIG.versionName) + ' ➔ New: <b>v' + escapeHtml(upd.version_name) + '</b></div>' +
           '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:12px;font-size:13px;margin-bottom:12px">' +
@@ -2539,7 +2540,7 @@
     if (csvBtn) csvBtn.onclick = () => {
       try {
         const xlsxBytes = buildOrdersSummaryXlsxBytes(state.orders || []);
-        const safeShop = String(state.shop.name || "JBLaundry").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "JBLaundry";
+        const safeShop = String(state.shop.name || "LaundryExpressPOS").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "LaundryExpressPOS";
         const dateTag = new Date().toISOString().slice(0, 10);
         const fileName = safeShop + "_Orders_Summary_" + dateTag + ".xlsx";
 
@@ -2623,7 +2624,7 @@
     if (printBtn) printBtn.onclick = () => {
       const ord = ui.activeReceiptOrder;
       if (window.JBAndroid && window.JBAndroid.printCurrentView) {
-        window.JBAndroid.printCurrentView(ord ? ord.orderNumber : "JB_Laundry_Receipt");
+        window.JBAndroid.printCurrentView(ord ? ord.orderNumber : "LaundryExpress_POS_Receipt");
       } else {
         window.print();
       }

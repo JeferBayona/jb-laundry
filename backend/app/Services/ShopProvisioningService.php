@@ -41,7 +41,7 @@ class ShopProvisioningService
                 'vat_registration_number' => $data['vat_registration_number'] ?? null,
                 'default_locale' => $data['default_locale'] ?? 'en',
                 'receipt_width_mm' => (int) ($data['receipt_width_mm'] ?? 58),
-                'receipt_footer_note' => 'Simple Billing. Smart Tracking. Better Business. — Powered by JB Laundry',
+                'receipt_footer_note' => 'Simple Billing. Smart Tracking. Better Business. — Powered by LaundryExpress POS',
                 'is_active' => true,
             ]);
 

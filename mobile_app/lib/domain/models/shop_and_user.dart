@@ -93,7 +93,7 @@ class ShopProfile {
     this.defaultLocale = 'en',
     this.receiptWidthMm = 58,
     this.receiptFooterNote =
-        'Simple Billing. Smart Tracking. Better Business. — JB Laundry',
+        'Simple Billing. Smart Tracking. Better Business. — LaundryExpress POS',
     this.subscriptionStatus = 'trialing',
     this.subscriptionPlanName = 'Starter',
     this.subscriptionExpiresAt,
@@ -165,7 +165,7 @@ class ShopProfile {
     final currency = (json['currency_code'] as String?) ?? 'PHP';
     return ShopProfile(
       id: (json['id'] as num?)?.toInt() ?? 1,
-      name: (json['name'] as String?) ?? 'JB Laundry Shop',
+      name: (json['name'] as String?) ?? 'LaundryExpress POS',
       phone: (json['phone'] as String?) ?? '',
       orderPrefix: (json['order_prefix'] as String?) ?? 'JB',
       address: (json['address'] as String?) ?? '',
@@ -178,7 +178,7 @@ class ShopProfile {
       defaultLocale: (json['default_locale'] as String?) ?? 'en',
       receiptWidthMm: (json['receipt_width_mm'] as num?)?.toInt() ?? 58,
       receiptFooterNote: (json['receipt_footer_note'] as String?) ??
-          'Simple Billing. Smart Tracking. Better Business. — JB Laundry',
+          'Simple Billing. Smart Tracking. Better Business. — LaundryExpress POS',
       subscriptionStatus:
           (subscriptionJson?['status'] as String?) ?? 'trialing',
       subscriptionPlanName: (planJson?['name'] as String?) ?? 'Starter',

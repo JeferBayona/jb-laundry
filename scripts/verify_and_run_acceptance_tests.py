@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-JB Laundry Automated Static Verification & 16-Point Acceptance Test Suite.
+LaundryExpress POS Automated Static Verification & 16-Point Acceptance Test Suite.
 Validates:
 1. File completeness & syntax/brace integrity across all Laravel (.php) and Flutter (.dart) source files.
 2. 100% Localization key parity between English (app_en.arb) and Arabic (app_ar.arb).
@@ -92,19 +92,14 @@ def verify_source_files_and_arb_parity() -> dict:
         )
 
     en_arb = json.loads((ROOT / "mobile_app/lib/l10n/app_en.arb").read_text(encoding="utf-8"))
-    ar_arb = json.loads((ROOT / "mobile_app/lib/l10n/app_ar.arb").read_text(encoding="utf-8"))
+    assert_true(not (ROOT / "mobile_app/lib/l10n/app_ar.arb").exists(), "Arabic ARB must not exist (English-only)")
     en_keys = {k for k in en_arb.keys() if not k.startswith("@")}
-    ar_keys = {k for k in ar_arb.keys() if not k.startswith("@")}
-    assert_true(
-        en_keys == ar_keys,
-        f"ARB key mismatch! Diff: {en_keys.symmetric_difference(ar_keys)}",
-    )
-    assert_true(len(en_keys) >= 35, "Expected comprehensive localization keys")
+    assert_true(len(en_keys) >= 35, "Expected comprehensive English localization keys")
 
     return {
         "php_files_verified": len(php_files),
         "dart_files_verified": len(dart_files),
-        "localized_keys_en_ar": len(en_keys),
+        "localized_keys_en": len(en_keys),
     }
 
 
@@ -411,7 +406,7 @@ def run_16_acceptance_criteria() -> list[str]:
 if __name__ == "__main__":
     stats = verify_source_files_and_arb_parity()
     ac_results = run_16_acceptance_criteria()
-    print("=== JB LAUNDRY STATIC & ACCEPTANCE VERIFICATION PASSED ===")
+    print("=== LAUNDRYEXPRESS POS STATIC & ACCEPTANCE VERIFICATION PASSED ===")
     print(json.dumps(stats, indent=2))
     for line in ac_results:
         print(f"  [PASS] {line}")

@@ -28,9 +28,9 @@ class AppLocalizations {
     Locale('en'),
   ];
 
-  String get appTitle => 'JB Laundry';
+  String get appTitle => 'LaundryExpress POS';
   String get appTagline => 'Simple Billing. Smart Tracking. Better Business.';
-  String get loginTitle => 'Sign In to JB Laundry';
+  String get loginTitle => 'Sign In to LaundryExpress POS';
   String get registerShopTitle => 'Register New Laundry Shop';
   String get mobileNumber => 'Mobile Number';
   String get password => 'Password';

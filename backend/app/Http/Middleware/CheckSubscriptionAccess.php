@@ -56,7 +56,7 @@ class CheckSubscriptionAccess
                 'subscription_status' => $resolvedStatus,
                 'expires_at' => $subscription->expires_at->toIso8601String(),
                 'grace_ends_at' => $subscription->grace_ends_at->toIso8601String(),
-                'message' => 'Your JB Laundry subscription has expired. Historical records and exports remain available in read-only mode. Please renew your subscription to create or update orders.',
+                'message' => 'Your LaundryExpress POS subscription has expired. Historical records and exports remain available in read-only mode. Please renew your subscription to create or update orders.',
             ], 402);
         }
 

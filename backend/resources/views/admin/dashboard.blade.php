@@ -4,7 +4,7 @@
 <div class="flex items-center justify-between mb-8">
     <div>
         <h1 class="text-2xl font-bold text-slate-900">Platform Overview & SaaS Metrics</h1>
-        <p class="text-sm text-slate-500">Central subscription, usage, and system health console for JB Laundry.</p>
+        <p class="text-sm text-slate-500">Central subscription, usage, and system health console for LaundryExpress POS.</p>
     </div>
 </div>
 

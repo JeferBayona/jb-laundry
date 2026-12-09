@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-JB Laundry Production Cloud Server (Render.com + Neon.tech Serverless PostgreSQL & Local SQLite).
+LaundryExpress POS Production Cloud Server (Render.com + Neon.tech Serverless PostgreSQL & Local SQLite).
 Company: JB Technologies LLC
-Product: JB Laundry SaaS Platform
+Product: LaundryExpress POS SaaS Platform
 
 Features:
 - Native Neon.tech PostgreSQL support via DATABASE_URL (psycopg v3) with serverless wake-up resilience,
@@ -371,7 +371,7 @@ def init_db() -> None:
                ON CONFLICT (code) DO NOTHING"""
         )
         # Sync latest bundled app_release.json metadata into app_releases table
-        rel_meta = {"version_code": 2, "version_name": "1.0.2", "release_notes": "Latest JB Laundry update.", "force_update": False}
+        rel_meta = {"version_code": 2, "version_name": "1.0.2", "release_notes": "Latest LaundryExpress POS update.", "force_update": False}
         if APP_RELEASE_JSON_PATH.exists():
             try:
                 rel_meta.update(json.loads(APP_RELEASE_JSON_PATH.read_text(encoding="utf-8")))
@@ -400,6 +400,7 @@ def init_db() -> None:
         # Normalize any non-PHP currency records to PHP (PhP-only SaaS configuration)
         db.execute("UPDATE shops SET currency = 'PHP', decimals = 2 WHERE currency != 'PHP'")
         db.execute("UPDATE subscription_payments SET currency = 'PHP' WHERE currency != 'PHP'")
+        db.execute("UPDATE shops SET name = 'LaundryExpress POS', app_label = 'LaundryExpress POS' WHERE name IN ('JB Laundry', 'JB Laundry Express') AND (app_label IS NULL OR app_label IN ('', 'JB Laundry', 'JB Laundry Express'))")
 
         # Seed default demo shop if database is fresh
         existing_demo = db.fetchone("SELECT id FROM shops WHERE phone = ?", ("+639171234567",))
@@ -410,7 +411,7 @@ def init_db() -> None:
             shop_row = db.fetchone(
                 """INSERT INTO shops (phone, name, owner_name, prefix, next_seq, currency, decimals, vat_rate,
                    is_active, plan_code, billing_cycle, subscription_status, expires_at, grace_ends_at, whatsapp_enabled, created_at)
-                   VALUES ('+639171234567', 'JB Laundry Express', 'Shop Owner', 'JB', 1001, 'PHP', 2, 12.0,
+                   VALUES ('+639171234567', 'LaundryExpress POS', 'Shop Owner', 'JB', 1001, 'PHP', 2, 12.0,
                            1, 'standard', 'monthly', 'active', ?, ?, 1, ?)
                    RETURNING id""",
                 (exp, grace, now),
@@ -640,7 +641,7 @@ def build_linked_stores_performance(
 def ensure_or_create_shop(
     db: DbSession,
     shop_phone: str,
-    shop_name: str = "JB Laundry Shop",
+    shop_name: str = "LaundryExpress POS",
     owner_name: str = "Shop Owner",
     currency: str = "PHP",
     plan_code: str = "starter",
@@ -837,7 +838,7 @@ def handle_http_request(
                 200,
                 [
                     ("Content-Type", "application/vnd.android.package-archive"),
-                    ("Content-Disposition", f'attachment; filename="JBLaundry-v{vname}.apk"'),
+                    ("Content-Disposition", f'attachment; filename="LaundryExpressPOS-v{vname}.apk"'),
                     ("Content-Length", str(len(apk))),
                     ("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"),
                 ],
@@ -848,7 +849,7 @@ def handle_http_request(
     if method == "GET" and path in ("/up", "/api/v1/health"):
         return json_resp(200, {
             "ok": True,
-            "service": "JB Laundry SaaS Cloud",
+            "service": "LaundryExpress POS SaaS Cloud",
             "database_engine": "neon_postgresql" if IS_POSTGRES else "local_sqlite",
             "server_time": utc_now_iso(),
         })
@@ -1096,7 +1097,7 @@ def handle_http_request(
         claims = verify_token(extract_bearer(headers))
         shop_phone = headers.get("x-shop-phone") or headers.get("X-Shop-Phone") or body.get("shop_phone") or "+639171234567"
         req_shop_id = int(body.get("shop_id") or 0)
-        shop_name = body.get("shop_name") or "JB Laundry Shop"
+        shop_name = body.get("shop_name") or "LaundryExpress POS"
         currency = body.get("currency") or "PHP"
         ops = body.get("operations") or []
 
@@ -1553,7 +1554,7 @@ ADMIN_PORTAL_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JB Technologies LLC — JB Laundry SaaS Admin Console</title>
+<title>JB Technologies LLC — LaundryExpress POS SaaS Admin Console</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #F1F5F9; color: #0F172A; min-height: 100vh; }
@@ -1767,7 +1768,7 @@ function renderRoot() {
       <div class="login-wrap">
         <form class="login-box" onsubmit="doAdminLogin(event)">
           <div style="font-size:11px;font-weight:800;color:#0284C7;letter-spacing:1px">JB TECHNOLOGIES LLC</div>
-          <h2 style="margin:6px 0 4px">JB Laundry SaaS Admin</h2>
+          <h2 style="margin:6px 0 4px">LaundryExpress POS Admin</h2>
           <p style="margin:0 0 18px;font-size:13px;color:#64748B">Sign in to manage laundry shops & subscriptions.</p>
           <div id="adm-err" style="color:#BE123C;font-size:13px;font-weight:600;margin-bottom:10px"></div>
           <div style="margin-bottom:12px">
@@ -1976,14 +1977,14 @@ function renderRoot() {
       <aside>
         <div>
           <div style="font-size:11px;font-weight:800;color:#38BDF8;letter-spacing:1px">JB TECHNOLOGIES LLC</div>
-          <div style="font-size:20px;font-weight:800;margin-top:4px">JB Laundry SaaS</div>
+          <div style="font-size:20px;font-weight:800;margin-top:4px">LaundryExpress POS</div>
           <div style="font-size:12px;color:#94A3B8;margin-bottom:22px">Cloud Administration</div>
           <button class="nav-item ${currentTab==='overview'?'active':''}" onclick="setTab('overview')">Overview & Subscriptions</button>
           <button class="nav-item ${currentTab==='shops'?'active':''}" onclick="setTab('shops')">Onboard Shops & Plans</button>
           <button class="nav-item ${currentTab==='messaging'?'active':''}" onclick="setTab('messaging')">WhatsApp & Webhooks</button>
           <button class="nav-item ${currentTab==='support'?'active':''}" onclick="setTab('support')">Privacy Support & Audit</button>
           <hr style="border:none;border-top:1px solid #1E293B;margin:16px 0">
-          <a href="/download-apk" style="display:block;color:#4ADE80;text-decoration:none;font-size:13px;font-weight:700;padding:8px 0">⬇ Download JBLaundry.apk</a>
+          <a href="/download-apk" style="display:block;color:#4ADE80;text-decoration:none;font-size:13px;font-weight:700;padding:8px 0">⬇ Download LaundryExpressPOS.apk</a>
         </div>
         <div>
           <button class="btn btn-rose" style="width:100%" onclick="adminLogout()">Sign Out</button>
@@ -2064,5 +2065,5 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), LocalHttpHandler)
     engine_label = "Neon.tech PostgreSQL" if IS_POSTGRES else "Local SQLite"
-    print(f"JB Laundry SaaS Cloud Server ({engine_label}) listening on http://0.0.0.0:{port}", flush=True)
+    print(f"LaundryExpress POS SaaS Cloud Server ({engine_label}) listening on http://0.0.0.0:{port}", flush=True)
     server.serve_forever()

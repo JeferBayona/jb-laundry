@@ -21,7 +21,7 @@
 
     <!-- Note: Screen orientation is intentionally NOT locked per Android Large Screen & Foldable guidelines -->
     <application
-        android:label="JB Laundry"
+        android:label="LaundryExpress POS"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:usesCleartextTraffic="false">

@@ -21,7 +21,7 @@ $APK_BUILD_ROOT = "$PROJECT_ROOT\android_apk_build"
 $DIST_DIR = "$PROJECT_ROOT\dist"
 Set-Location $APK_BUILD_ROOT
 
-Write-Host "=== Step 1: Compiling JB Laundry Android Resources with AAPT2 ===" -ForegroundColor Cyan
+Write-Host "=== Step 1: Compiling LaundryExpress POS Android Resources with AAPT2 ===" -ForegroundColor Cyan
 if (Test-Path "$APK_BUILD_ROOT\build") { Remove-Item -Recurse -Force "$APK_BUILD_ROOT\build" }
 New-Item -ItemType Directory -Force -Path "$APK_BUILD_ROOT\build\classes" | Out-Null
 New-Item -ItemType Directory -Force -Path $DIST_DIR | Out-Null
@@ -56,7 +56,7 @@ if ($LASTEXITCODE -ne 0) { throw "Zipalign failed!" }
 Write-Host "=== Step 7: Generating JB Technologies Release Keystore ===" -ForegroundColor Cyan
 $KEYSTORE = "$APK_BUILD_ROOT\jblaundry.keystore"
 if (-not (Test-Path $KEYSTORE)) {
-    & $KEYTOOL -genkeypair -keystore $KEYSTORE -storepass "jblaundry2026" -alias "jblaundry" -keypass "jblaundry2026" -dname "CN=JB Laundry, OU=Mobile, O=JB Technologies LLC, L=Manila, S=NCR, C=PH" -validity 10000 -keyalg RSA -keysize 2048
+    & $KEYTOOL -genkeypair -keystore $KEYSTORE -storepass "jblaundry2026" -alias "jblaundry" -keypass "jblaundry2026" -dname "CN=LaundryExpress POS, OU=Mobile, O=JB Technologies LLC, L=Manila, S=NCR, C=PH" -validity 10000 -keyalg RSA -keysize 2048
 }
 
 Write-Host "=== Step 8: Signing APK (v1 + v2 + v3 Schemes) ===" -ForegroundColor Cyan
@@ -68,11 +68,13 @@ Write-Host "=== Step 9: Verifying APK Cryptographic Signature ===" -ForegroundCo
 & $APKSIGNER verify --verbose $FINAL_APK
 if ($LASTEXITCODE -ne 0) { throw "APK signature verification failed!" }
 
-Write-Host "=== Step 10: Copying JBLaundry.apk to Downloads Folder ===" -ForegroundColor Cyan
-$DOWNLOADS_APK = "C:\Users\ACER\Downloads\JBLaundry.apk"
+Write-Host "=== Step 10: Copying LaundryExpressPOS.apk to Downloads Folder ===" -ForegroundColor Cyan
+$DOWNLOADS_APK = "C:\Users\ACER\Downloads\LaundryExpressPOS.apk"
+$DOWNLOADS_LEGACY_APK = "C:\Users\ACER\Downloads\JBLaundry.apk"
 Copy-Item $FINAL_APK -Destination $DOWNLOADS_APK -Force
+Copy-Item $FINAL_APK -Destination $DOWNLOADS_LEGACY_APK -Force
 
 $apkSizeKb = [math]::Round((Get-Item $FINAL_APK).Length / 1KB, 2)
-Write-Host "SUCCESS! Signed JBLaundry.apk built ($apkSizeKb KB)" -ForegroundColor Green
+Write-Host "SUCCESS! Signed LaundryExpressPOS.apk built ($apkSizeKb KB)" -ForegroundColor Green
 Write-Host "1) $FINAL_APK" -ForegroundColor Green
 Write-Host "2) $DOWNLOADS_APK" -ForegroundColor Green

@@ -1,6 +1,6 @@
 # Free 24/7 SaaS Deployment Guide: Neon.tech (PostgreSQL) + Render.com
 
-Follow these 4 steps (~10 minutes, **$0/month**) to put **JB Laundry** permanently online and build your commercial subscription-locked `JBLaundry.apk`.
+Follow these 4 steps (~10 minutes, **$0/month**) to put **LaundryExpress POS** permanently online and build your commercial subscription-locked `JBLaundry.apk`.
 
 ---
 

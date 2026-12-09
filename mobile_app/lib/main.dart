@@ -65,7 +65,7 @@ class JbLaundryApp extends StatelessWidget {
       listenable: sessionVm,
       builder: (context, _) {
         return MaterialApp(
-          title: 'JB Laundry',
+          title: 'LaundryExpress POS',
           debugShowCheckedModeBanner: false,
           theme: AppTheme.lightTheme(),
           locale: sessionVm.locale,

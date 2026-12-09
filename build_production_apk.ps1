@@ -69,7 +69,7 @@ Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Cyan
 Write-Host "COMMERCIAL CUSTOMER APK READY (v$verName - Build #$verCode)!" -ForegroundColor Green
 Write-Host "Locked Cloud Server : $apiUrl" -ForegroundColor Green
-Write-Host "Phone Install File  : C:\Users\ACER\Downloads\JBLaundry.apk" -ForegroundColor Green
+Write-Host "Phone Install File  : C:\Users\ACER\Downloads\LaundryExpressPOS.apk" -ForegroundColor Green
 Write-Host "Next: Run 'git add -A ; git commit -m `"Release v$verName`" ; git push'" -ForegroundColor Yellow
 Write-Host "      All connected shop phones will automatically get the Update Popup!" -ForegroundColor Yellow
 Write-Host "=================================================================" -ForegroundColor Cyan

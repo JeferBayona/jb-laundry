@@ -129,7 +129,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 const Text(
-                  'JB Laundry SaaS Subscription',
+                  'LaundryExpress POS SaaS Subscription',
                   style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 8),
@@ -228,7 +228,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         OutlinedButton.icon(
           onPressed: widget.sessionVm.signOut,
           icon: const Icon(Icons.logout),
-          label: const Text('Sign Out of JB Laundry'),
+          label: const Text('Sign Out of LaundryExpress POS'),
           style: OutlinedButton.styleFrom(
             minimumSize: const Size.fromHeight(52),
           ),

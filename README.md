@@ -1,7 +1,7 @@
-# JB Laundry — Android POS Billing, Order Tracking & SaaS Platform
+# LaundryExpress POS — Android POS Billing, Order Tracking & SaaS Platform
 
 **Company:** JB Technologies LLC  
-**Product:** JB Laundry (*Simple Billing. Smart Tracking. Better Business.*)  
+**Product:** LaundryExpress POS (*Simple Billing. Smart Tracking. Better Business.*)  
 **Version:** 1.0 (Phase 1 + Phase 2 Full Stack Implementation)
 
 ---

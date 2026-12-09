@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>JB Laundry Cloud Admin — JB Technologies LLC</title>
+    <title>LaundryExpress POS Cloud Admin — JB Technologies LLC</title>
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen flex">
@@ -11,7 +11,7 @@
         <div>
             <div class="p-6 border-b border-slate-800">
                 <div class="text-xs uppercase tracking-widest text-sky-400 font-semibold">JB Technologies LLC</div>
-                <div class="text-xl font-bold mt-1">JB Laundry SaaS</div>
+                <div class="text-xl font-bold mt-1">LaundryExpress POS SaaS</div>
                 <div class="text-xs text-slate-400 mt-1">Platform Administration</div>
             </div>
             <nav class="p-4 space-y-1.5 text-sm font-medium">

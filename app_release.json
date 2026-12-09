@@ -1,6 +1,6 @@
 {
-    "version_code":  7,
-    "version_name":  "1.0.7",
-    "release_notes":  "True in-app Native Android Auto-Updater (direct Package Installer) \u0026 zero-touch automatic Cloud Sync whenever internet is available.",
+    "version_code":  8,
+    "version_name":  "1.0.8",
+    "release_notes":  "Renamed application to LaundryExpress POS across Android launcher, POS UI, receipts, updater, and Admin Console.",
     "force_update":  false
 }

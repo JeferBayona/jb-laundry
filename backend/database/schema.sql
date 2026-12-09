@@ -1,7 +1,7 @@
 -- =============================================================================
--- JB LAUNDRY SAAS PLATFORM - POSTGRESQL 16 MULTI-TENANT SCHEMA
+-- LAUNDRYEXPRESS POS SAAS PLATFORM - POSTGRESQL 16 MULTI-TENANT SCHEMA
 -- Company: JB Technologies LLC
--- Product: JB Laundry (Android POS, Order Tracking, WhatsApp/SMS & SaaS Admin)
+-- Product: LaundryExpress POS (Android POS, Order Tracking, WhatsApp/SMS & SaaS Admin)
 -- =============================================================================
 
 -- 1. SUBSCRIPTION PLANS (Managed by JB Technologies Administrators)

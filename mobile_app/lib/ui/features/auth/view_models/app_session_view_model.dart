@@ -115,7 +115,7 @@ class AppSessionViewModel extends ChangeNotifier {
     UserRole role = UserRole.owner,
   }) async {
     final session = await _authRepository.startOfflineLocalShopSession(
-      shopName: 'JB Laundry Express',
+      shopName: 'LaundryExpress POS',
       ownerName: 'Shop Owner',
       mobile: '+639170000001',
       currencyCode: currencyCode,
