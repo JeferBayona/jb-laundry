@@ -1,6 +1,6 @@
 {
-    "version_code":  5,
-    "version_name":  "1.0.5",
-    "release_notes":  "Added Multi-Store Owner Account, 1-Tap Store Switcher, All-Stores Performance Dashboard, and Native Android OTA Auto-Update.",
+    "version_code":  6,
+    "version_name":  "1.0.6",
+    "release_notes":  "Fixed Summary of Orders export to save \u0026 share genuine Excel (.xlsx) files with styled columns.",
     "force_update":  false
 }

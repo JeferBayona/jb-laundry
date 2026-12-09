@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 5 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.5" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 6 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.6" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -191,7 +191,7 @@
       payLater: "Pay Later",
       synced: "Cloud Synced",
       offlineQ: "Offline Queue",
-      readOnlyMsg: "Subscription Expired — Read-Only Mode active. Historical invoices and CSV export remain open. Renew in Settings to create new bills."
+      readOnlyMsg: "Subscription Expired — Read-Only Mode active. Historical invoices and Excel export remain open. Renew in Settings to create new bills."
     }
   };
 
@@ -1008,6 +1008,243 @@
     return '<svg width="92" height="92" viewBox="0 0 84 84" xmlns="http://www.w3.org/2000/svg" style="background:#fff;padding:4px">' + rects + '</svg>';
   }
 
+  function escapeXml(val) {
+    return String(val == null ? "" : val)
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&apos;");
+  }
+
+  const __CRC32_TABLE = (function() {
+    const tbl = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      tbl[n] = c >>> 0;
+    }
+    return tbl;
+  })();
+
+  function crc32Bytes(u8) {
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < u8.length; i++) {
+      crc = (__CRC32_TABLE[(crc ^ u8[i]) & 0xFF] ^ (crc >>> 8)) >>> 0;
+    }
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function buildStoredZip(entries) {
+    const enc = new TextEncoder();
+    const prepared = entries.map(e => {
+      const nameBytes = enc.encode(e.name);
+      const dataBytes = typeof e.data === "string" ? enc.encode(e.data) : e.data;
+      const crc = crc32Bytes(dataBytes);
+      return { nameBytes, dataBytes, crc, offset: 0 };
+    });
+
+    let localSize = 0;
+    let cdSize = 0;
+    prepared.forEach(p => {
+      p.offset = localSize;
+      localSize += 30 + p.nameBytes.length + p.dataBytes.length;
+      cdSize += 46 + p.nameBytes.length;
+    });
+
+    const out = new Uint8Array(localSize + cdSize + 22);
+    const dv = new DataView(out.buffer);
+    let pos = 0;
+    const dosTime = 0x4000;
+    const dosDate = 0x5889;
+
+    prepared.forEach(p => {
+      dv.setUint32(pos, 0x04034b50, true); pos += 4;
+      dv.setUint16(pos, 20, true); pos += 2;
+      dv.setUint16(pos, 0x0800, true); pos += 2;
+      dv.setUint16(pos, 0, true); pos += 2;
+      dv.setUint16(pos, dosTime, true); pos += 2;
+      dv.setUint16(pos, dosDate, true); pos += 2;
+      dv.setUint32(pos, p.crc, true); pos += 4;
+      dv.setUint32(pos, p.dataBytes.length, true); pos += 4;
+      dv.setUint32(pos, p.dataBytes.length, true); pos += 4;
+      dv.setUint16(pos, p.nameBytes.length, true); pos += 2;
+      dv.setUint16(pos, 0, true); pos += 2;
+      out.set(p.nameBytes, pos); pos += p.nameBytes.length;
+      out.set(p.dataBytes, pos); pos += p.dataBytes.length;
+    });
+
+    const cdStart = pos;
+    prepared.forEach(p => {
+      dv.setUint32(pos, 0x02014b50, true); pos += 4;
+      dv.setUint16(pos, 20, true); pos += 2;
+      dv.setUint16(pos, 20, true); pos += 2;
+      dv.setUint16(pos, 0x0800, true); pos += 2;
+      dv.setUint16(pos, 0, true); pos += 2;
+      dv.setUint16(pos, dosTime, true); pos += 2;
+      dv.setUint16(pos, dosDate, true); pos += 2;
+      dv.setUint32(pos, p.crc, true); pos += 4;
+      dv.setUint32(pos, p.dataBytes.length, true); pos += 4;
+      dv.setUint32(pos, p.dataBytes.length, true); pos += 4;
+      dv.setUint16(pos, p.nameBytes.length, true); pos += 2;
+      dv.setUint16(pos, 0, true); pos += 2;
+      dv.setUint16(pos, 0, true); pos += 2;
+      dv.setUint16(pos, 0, true); pos += 2;
+      dv.setUint16(pos, 0, true); pos += 2;
+      dv.setUint32(pos, 0, true); pos += 4;
+      dv.setUint32(pos, p.offset, true); pos += 4;
+      out.set(p.nameBytes, pos); pos += p.nameBytes.length;
+    });
+
+    dv.setUint32(pos, 0x06054b50, true); pos += 4;
+    dv.setUint16(pos, 0, true); pos += 2;
+    dv.setUint16(pos, 0, true); pos += 2;
+    dv.setUint16(pos, prepared.length, true); pos += 2;
+    dv.setUint16(pos, prepared.length, true); pos += 2;
+    dv.setUint32(pos, cdSize, true); pos += 4;
+    dv.setUint32(pos, cdStart, true); pos += 4;
+    dv.setUint16(pos, 0, true);
+    return out;
+  }
+
+  function uint8ToBase64(u8) {
+    let bin = "";
+    const chunk = 8192;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + chunk, u8.length)));
+    }
+    return btoa(bin);
+  }
+
+  function buildOrdersSummaryXlsxBytes(ordersList) {
+    const headers = [
+      "Order No.",
+      "Invoice No.",
+      "Date",
+      "Customer",
+      "Mobile No.",
+      "Total",
+      "Balance",
+      "Payment Status"
+    ];
+    const colLetters = ["A", "B", "C", "D", "E", "F", "G", "H"];
+
+    const strCell = (ref, text, styleIdx) =>
+      '<c r="' + ref + '" s="' + styleIdx + '" t="inlineStr"><is><t xml:space="preserve">' + escapeXml(text) + '</t></is></c>';
+    const numCell = (ref, val, styleIdx) =>
+      '<c r="' + ref + '" s="' + styleIdx + '" t="n"><v>' + (Number(val) || 0).toFixed(2) + '</v></c>';
+
+    let rowsXml = '<row r="1" ht="22" customHeight="1">' +
+      headers.map((h, idx) => strCell(colLetters[idx] + "1", h, 1)).join("") +
+    '</row>';
+
+    (ordersList || []).forEach((o, i) => {
+      const r = i + 2;
+      const cleanDate = String(o.orderedAt || "").slice(0, 16).replace("T", " ");
+      const statusText = String(o.paymentStatus || "unpaid").toUpperCase();
+      rowsXml += '<row r="' + r + '">' +
+        strCell("A" + r, o.orderNumber || "", 0) +
+        strCell("B" + r, o.invoiceNumber || "", 0) +
+        strCell("C" + r, cleanDate, 0) +
+        strCell("D" + r, o.customerName || "Walk-in Customer", 0) +
+        strCell("E" + r, o.customerMobile || "", 0) +
+        numCell("F" + r, o.totalAmount, 2) +
+        numCell("G" + r, o.balanceDue, 2) +
+        strCell("H" + r, statusText, 0) +
+      '</row>';
+    });
+
+    const lastRow = Math.max(1, (ordersList || []).length + 1);
+    const sheetXml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<dimension ref="A1:H' + lastRow + '"/>' +
+        '<cols>' +
+          '<col min="1" max="1" width="16" customWidth="1"/>' +
+          '<col min="2" max="2" width="18" customWidth="1"/>' +
+          '<col min="3" max="3" width="20" customWidth="1"/>' +
+          '<col min="4" max="4" width="26" customWidth="1"/>' +
+          '<col min="5" max="5" width="18" customWidth="1"/>' +
+          '<col min="6" max="6" width="15" customWidth="1"/>' +
+          '<col min="7" max="7" width="15" customWidth="1"/>' +
+          '<col min="8" max="8" width="18" customWidth="1"/>' +
+        '</cols>' +
+        '<sheetData>' + rowsXml + '</sheetData>' +
+      '</worksheet>';
+
+    const stylesXml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<fonts count="2">' +
+          '<font><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>' +
+          '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>' +
+        '</fonts>' +
+        '<fills count="3">' +
+          '<fill><patternFill patternType="none"/></fill>' +
+          '<fill><patternFill patternType="gray125"/></fill>' +
+          '<fill><patternFill patternType="solid"><fgColor rgb="FF0369A1"/><bgColor indexed="64"/></patternFill></fill>' +
+        '</fills>' +
+        '<borders count="2">' +
+          '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+          '<border>' +
+            '<left style="thin"><color rgb="FFCBD5E1"/></left>' +
+            '<right style="thin"><color rgb="FFCBD5E1"/></right>' +
+            '<top style="thin"><color rgb="FFCBD5E1"/></top>' +
+            '<bottom style="thin"><color rgb="FFCBD5E1"/></bottom>' +
+            '<diagonal/>' +
+          '</border>' +
+        '</borders>' +
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+        '<cellXfs count="3">' +
+          '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>' +
+          '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>' +
+          '<xf numFmtId="4" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>' +
+        '</cellXfs>' +
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+      '</styleSheet>';
+
+    const workbookXml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        '<sheets><sheet name="Summary of Orders" sheetId="1" r:id="rId1"/></sheets>' +
+      '</workbook>';
+
+    const wbRelsXml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+      '</Relationships>';
+
+    const rootRelsXml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+      '</Relationships>';
+
+    const contentTypesXml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+      '</Types>';
+
+    return buildStoredZip([
+      { name: "[Content_Types].xml", data: contentTypesXml },
+      { name: "_rels/.rels", data: rootRelsXml },
+      { name: "xl/workbook.xml", data: workbookXml },
+      { name: "xl/_rels/workbook.xml.rels", data: wbRelsXml },
+      { name: "xl/styles.xml", data: stylesXml },
+      { name: "xl/worksheets/sheet1.xml", data: sheetXml }
+    ]);
+  }
+
   function escapeHtml(s) {
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1552,7 +1789,7 @@
         '<h2 style="margin:0;font-size:19px">Business Reports — ' + escapeHtml(state.shop.name) + '</h2>' +
         '<div class="row">' +
           (isMultiStoreOwner() ? '<button class="btn btn-outline btn-sm" data-goto-tab="multistore">🏢 All Stores (' + state.linkedStores.length + ')</button>' : '') +
-          '<button class="btn btn-primary btn-sm" id="btn-export-csv">⬇ Export CSV</button>' +
+          '<button class="btn btn-primary btn-sm" id="btn-export-csv">📊 Export Excel (.xlsx)</button>' +
         '</div>' +
       '</div>' +
       '<div class="grid-kpi">' +
@@ -2240,21 +2477,33 @@
       };
     });
 
-    // Reports CSV Export
+    // Reports Excel (.xlsx) Summary of Orders Export
     const csvBtn = document.getElementById("btn-export-csv");
     if (csvBtn) csvBtn.onclick = () => {
-      let csv = "OrderNo,InvoiceNo,Date,Customer,Mobile,Stage,Total,Paid,Balance,PaymentStatus\n";
-      state.orders.forEach(o => {
-        csv += [o.orderNumber, o.invoiceNumber, o.orderedAt, '"' + o.customerName + '"', o.customerMobile || "", o.stage, o.totalAmount, o.amountPaid, o.balanceDue, o.paymentStatus].join(",") + "\n";
-      });
-      if (window.JBAndroid && window.JBAndroid.shareText) {
-        window.JBAndroid.shareText("JB Laundry Orders CSV Export", csv);
-      } else {
-        const blob = new Blob([csv], { type: "text/csv" });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = "jb-laundry-export.csv";
-        a.click();
+      try {
+        const xlsxBytes = buildOrdersSummaryXlsxBytes(state.orders || []);
+        const safeShop = String(state.shop.name || "JBLaundry").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "JBLaundry";
+        const dateTag = new Date().toISOString().slice(0, 10);
+        const fileName = safeShop + "_Orders_Summary_" + dateTag + ".xlsx";
+
+        if (window.JBAndroid && window.JBAndroid.saveAndShareExcel) {
+          window.JBAndroid.saveAndShareExcel(fileName, uint8ToBase64(xlsxBytes));
+        } else {
+          const blob = new Blob([xlsxBytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => {
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+          }, 500);
+          toast("Downloaded " + fileName);
+        }
+      } catch (err) {
+        toast("Export failed: " + (err && err.message ? err.message : "Unknown error"));
       }
     };
 

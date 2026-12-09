@@ -1,6 +1,7 @@
 package com.jbtechnologies.jblaundry;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -17,9 +18,12 @@ import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -33,6 +37,8 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -380,6 +386,94 @@ public class MainActivity extends Activity {
                 startActivity(intent);
             } catch (Exception e) {
                 Toast.makeText(MainActivity.this, "Unable to open WhatsApp.", Toast.LENGTH_SHORT).show();
+            }
+        }
+
+        @JavascriptInterface
+        public void saveAndShareExcel(final String fileName, final String base64Xlsx) {
+            try {
+                String cleanName = (fileName == null || fileName.trim().isEmpty())
+                        ? "Orders_Summary.xlsx"
+                        : fileName.replaceAll("[^A-Za-z0-9._-]", "_");
+                if (!cleanName.toLowerCase().endsWith(".xlsx")) {
+                    cleanName = cleanName + ".xlsx";
+                }
+                byte[] xlsxBytes = Base64.decode(base64Xlsx, Base64.DEFAULT);
+                String mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+                // 1. Save directly to user's Downloads folder on Android 10+ (API 29+) without needing runtime permissions
+                boolean savedToDownloads = false;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    try {
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.Downloads.DISPLAY_NAME, cleanName);
+                        values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                        Uri dlUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                        if (dlUri != null) {
+                            OutputStream os = getContentResolver().openOutputStream(dlUri);
+                            if (os != null) {
+                                os.write(xlsxBytes);
+                                os.flush();
+                                os.close();
+                                savedToDownloads = true;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                } else {
+                    try {
+                        File extDl = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                        if (extDl != null) {
+                            if (!extDl.exists()) extDl.mkdirs();
+                            File outF = new File(extDl, cleanName);
+                            FileOutputStream fos = new FileOutputStream(outF);
+                            fos.write(xlsxBytes);
+                            fos.flush();
+                            fos.close();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                // 2. Write export file to ExportFileProvider cache dir so Share/Open sheet works across Android 7-15
+                File exportDir = new File(getCacheDir(), "exports");
+                if (!exportDir.exists()) exportDir.mkdirs();
+                File cacheFile = new File(exportDir, cleanName);
+                FileOutputStream cacheOut = new FileOutputStream(cacheFile);
+                cacheOut.write(xlsxBytes);
+                cacheOut.flush();
+                cacheOut.close();
+
+                final Uri shareUri = Uri.parse("content://" + ExportFileProvider.AUTHORITY + "/" + Uri.encode(cleanName));
+                final String finalName = cleanName;
+                final boolean wasSavedDl = savedToDownloads;
+
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(
+                                MainActivity.this,
+                                wasSavedDl ? ("Excel saved to Downloads/" + finalName) : ("Excel ready: " + finalName),
+                                Toast.LENGTH_LONG
+                        ).show();
+                        try {
+                            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                            shareIntent.setType(mime);
+                            shareIntent.putExtra(Intent.EXTRA_SUBJECT, finalName);
+                            shareIntent.putExtra(Intent.EXTRA_STREAM, shareUri);
+                            shareIntent.setClipData(ClipData.newRawUri(finalName, shareUri));
+                            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            Intent chooser = Intent.createChooser(shareIntent, "Export Excel: " + finalName);
+                            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(chooser);
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this, "Saved Excel file: " + finalName, Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                showToast("Excel export failed: " + e.getMessage());
             }
         }
 
