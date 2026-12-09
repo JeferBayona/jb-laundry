@@ -1354,8 +1354,14 @@ def handle_http_request(
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
         return json_resp(200, {"ok": True, "currency": "PHP", "plans": plans})
 
-    # ---------------- SHOP CLOUD REGISTRATION & LOGIN (WITH PLAN SEAT CAP & DEDICATED STAFF LOGIN) ----------------
+    # ---------------- SHOP CLOUD LOGIN (SHOP OWNER CREATION RESTRICTED TO PLATFORM ADMIN) ----------------
     if method == "POST" and path == "/api/v1/auth/register-shop":
+        if not require_admin(headers):
+            return json_resp(403, {
+                "ok": False,
+                "code": "ADMIN_PROVISION_ONLY",
+                "message": "Public shop self-registration is disabled. Only the JB Technologies Administrator can create Shop Owner accounts.",
+            })
         shop_name = (body.get("shop_name") or "").strip()
         owner_name = (body.get("owner_name") or "Shop Owner").strip()
         mobile = clean_display_phone(body.get("mobile") or "")

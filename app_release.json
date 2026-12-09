@@ -1,6 +1,6 @@
 {
-    "version_code":  12,
-    "version_name":  "1.0.12",
-    "release_notes":  "Added Free Automatic Background SIM SMS (₱0 API fee via phone Unli-Text SIM on Order Saved \u0026 Ready for Collection) + camera-scannable Live QR Web Order Tracker.",
+    "version_code":  13,
+    "version_name":  "1.0.13",
+    "release_notes":  "Removed public Register New Shop from Sign-In (Admin-provisioned Owner accounts only), plus Free Automatic Background SIM SMS \u0026 Live QR Order Tracker.",
     "force_update":  false
 }
