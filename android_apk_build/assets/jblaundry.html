@@ -159,8 +159,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 14 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.14" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 15 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.15" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -263,9 +263,10 @@
         appLabel: "",
         prefix: "JB",
         nextSeq: 1001,
-        phone: "+639171234567",
-        address: "Main Street, Neighborhood Shop #1",
-        vatReg: "VAT-2026-998877",
+        phone: "",
+        contactPhone: "",
+        address: "",
+        vatReg: "",
         currency: "PHP",
         decimals: 2,
         vatEnabled: true,
@@ -349,8 +350,20 @@
           merged.shop.name = "LaundryExpress POS";
           if (merged.shop.appLabel) merged.shop.appLabel = "LaundryExpress POS";
         }
+        if (merged.shop.address === "Main Street, Neighborhood Shop #1") {
+          merged.shop.address = "";
+        }
+        if (merged.shop.vatReg === "VAT-2026-998877") {
+          merged.shop.vatReg = "";
+        }
+        if (merged.shop.phone) {
+          merged.shop.phone = String(merged.shop.phone).split("#")[0];
+        }
+        if (!merged.shop.contactPhone && merged.shop.phone && merged.shop.phone !== "+639171234567") {
+          merged.shop.contactPhone = merged.shop.phone;
+        }
         if (!Array.isArray(merged.catalog) || merged.catalog.some(it => it && (/[\u0600-\u06FF]/.test(JSON.stringify(it)) || it.en === "Dishdasha"))) {
-          merged.catalog = DEFAULT_CATALOG;
+          merged.catalog = JSON.parse(JSON.stringify(DEFAULT_CATALOG));
         }
         if (!Array.isArray(merged.linkedStores)) merged.linkedStores = [];
         if (!Array.isArray(merged.staffMembers)) merged.staffMembers = [];
@@ -401,6 +414,7 @@
     activeReceiptOrder: null,
     activePaymentOrder: null,
     activeHistoryCustomer: null,
+    catalogModalItem: null,
     showStoreSwitcherModal: false,
     switchingStore: false,
     pendingAppUpdate: null,
@@ -408,7 +422,8 @@
   };
 
   window.__handleAndroidBack = function() {
-    if (ui.showStoreSwitcherModal || ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
+    if (ui.catalogModalItem || ui.showStoreSwitcherModal || ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
+      ui.catalogModalItem = null;
       ui.showStoreSwitcherModal = false;
       ui.activeReceiptOrder = null;
       ui.activePaymentOrder = null;
@@ -573,12 +588,29 @@
     return "PhP " + Number(amount || 0).toFixed(2);
   }
 
+  function getReceiptShopPhone(order) {
+    const raw = (
+      (state.shop && (state.shop.contactPhone || state.shop.phone || state.shop.ownerMobile)) ||
+      (order && order.shopPhone) ||
+      ""
+    );
+    const cleaned = String(raw).split("#")[0].trim();
+    return cleaned === "+639171234567" && !(state.shop && state.shop.id) ? "" : cleaned;
+  }
+
+  function getReceiptShopAddress(order) {
+    return String((state.shop && state.shop.address) || (order && order.shopAddress) || "").trim();
+  }
+
   function buildFreeSmsText(eventType, order) {
     const shopName = (state.shop && state.shop.name) ? state.shop.name : "LaundryExpress POS";
+    const shopAddr = getReceiptShopAddress(order);
+    const shopTel = getReceiptShopPhone(order);
+    const headerExtra = (shopAddr ? ("\n" + shopAddr) : "") + (shopTel ? ("\nTel: " + shopTel) : "");
     const includeLink = state.shop && state.shop.includeTrackingLinkInSms !== false;
     const trackLine = includeLink ? ("\nTrack Live: " + getOrderTrackingUrl(order)) : "";
     if (eventType === "order_received") {
-      return shopName +
+      return shopName + headerExtra +
         "\nOrder Received: " + order.orderNumber +
         "\nCustomer: " + (order.customerName || "Walk-in") +
         "\nTotal: " + fmtSmsMoney(order.totalAmount) +
@@ -589,13 +621,13 @@
         "\nThank you!";
     }
     if (eventType === "order_ready") {
-      return shopName +
+      return shopName + headerExtra +
         "\nGood news! Your laundry order " + order.orderNumber + " is READY FOR COLLECTION." +
         (Number(order.balanceDue) > 0.001 ? ("\nBalance Due: " + fmtSmsMoney(order.balanceDue)) : "\nPayment: FULL PAID") +
         trackLine +
         "\nThank you!";
     }
-    return shopName +
+    return shopName + headerExtra +
       "\nReminder for laundry order " + order.orderNumber + "." +
       "\nPending Balance: " + fmtSmsMoney(order.balanceDue) +
       trackLine +
@@ -603,10 +635,13 @@
   }
 
   function buildWhatsAppTemplate(eventType, order) {
+    const shopAddr = getReceiptShopAddress(order);
+    const shopTel = getReceiptShopPhone(order);
+    const shopDetails = (shopAddr ? ("\nAddress: " + shopAddr) : "") + (shopTel ? ("\nContact No.: " + shopTel) : "");
     const includeLink = state.shop && state.shop.includeTrackingLinkInSms !== false;
     const trackLine = includeLink ? ("\n\n🔗 Track Live Status & Receipt:\n" + getOrderTrackingUrl(order)) : "";
     if (eventType === "order_received") {
-      return "Dear Customer,\n\nYour laundry order has been received successfully.\n\nOrder No: *" + order.orderNumber +
+      return "*" + state.shop.name + "*" + shopDetails + "\n\nDear Customer,\nYour laundry order has been received successfully.\n\nOrder No: *" + order.orderNumber +
         "*\nTotal: *" + fmtMoney(order.totalAmount) + "*\nPaid: " + fmtMoney(order.amountPaid) +
         "\nBalance Due: " + fmtMoney(order.balanceDue) +
         "\nExpected Ready: " + String(order.expectedDate || "").slice(0, 10) +
@@ -614,11 +649,11 @@
         "\n\nThank you for choosing " + state.shop.name + ".";
     }
     if (eventType === "order_ready") {
-      return "Dear Customer,\n\nGood news! Your laundry order *" + order.orderNumber + "* is *READY FOR COLLECTION* at " + state.shop.name + "." +
+      return "*" + state.shop.name + "*" + shopDetails + "\n\nDear Customer,\nGood news! Your laundry order *" + order.orderNumber + "* is *READY FOR COLLECTION*." +
         (Number(order.balanceDue) > 0.001 ? ("\nBalance Due: *" + fmtMoney(order.balanceDue) + "*") : "\nStatus: *PAID*") +
         trackLine + "\n\nThank you.";
     }
-    return "Dear Customer,\n\nThis is a reminder regarding your pending laundry payment (*" + fmtMoney(order.balanceDue) + "*).\n\nOrder No: *" +
+    return "*" + state.shop.name + "*" + shopDetails + "\n\nDear Customer,\nThis is a reminder regarding your pending laundry payment (*" + fmtMoney(order.balanceDue) + "*).\n\nOrder No: *" +
       order.orderNumber + "*" + trackLine + "\n\nPlease contact " + state.shop.name + " for details.";
   }
 
@@ -915,12 +950,55 @@
     if (!state.storeVaults) state.storeVaults = {};
     state.storeVaults[String(sid)] = {
       shop: JSON.parse(JSON.stringify(state.shop)),
+      catalog: JSON.parse(JSON.stringify(state.catalog || DEFAULT_CATALOG)),
       orders: JSON.parse(JSON.stringify(state.orders || [])),
       customers: JSON.parse(JSON.stringify(state.customers || [])),
       payments: JSON.parse(JSON.stringify(state.payments || [])),
       notifications: JSON.parse(JSON.stringify(state.notifications || [])),
       syncQueue: JSON.parse(JSON.stringify(state.syncQueue || []))
     };
+  }
+
+  async function syncShopProfileAndCatalog() {
+    saveCurrentStoreVault();
+    persist();
+    if (!isOwnerRole()) return;
+    const profilePayload = {
+      address: (state.shop.address || "").trim(),
+      contactPhone: (state.shop.contactPhone || state.shop.phone || "").split("#")[0].trim(),
+      vatReg: (state.shop.vatReg || "").trim(),
+      vatRate: Number(state.shop.vatRate) || 0,
+      catalog: state.catalog || []
+    };
+    const base = getActiveApiBase();
+    if (base && state.shop.authToken && isOnlineNow()) {
+      try {
+        const res = await apiFetch(base + "/owner/shop-profile", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": "Bearer " + state.shop.authToken
+          },
+          body: JSON.stringify({
+            shop_id: Number(state.shop.id) || 0,
+            address: profilePayload.address,
+            contact_phone: profilePayload.contactPhone,
+            vat_reg: profilePayload.vatReg,
+            vat_rate: profilePayload.vatRate,
+            catalog: profilePayload.catalog
+          })
+        });
+        if (res.ok) {
+          saveCurrentStoreVault();
+          persist();
+          return;
+        }
+      } catch (e) {}
+    }
+    // Offline fallback: queue shop_profile operation for automatic sync
+    state.syncQueue = (state.syncQueue || []).filter(op => op.entity_type !== "shop_profile");
+    enqueueSync("shop_profile", "shop-" + (Number(state.shop.id) || 0), "update", profilePayload);
   }
 
   async function switchActiveStore(targetShopId, targetTabAfter) {
@@ -949,6 +1027,7 @@
 
     const prevSnapshot = {
       shop: JSON.parse(JSON.stringify(state.shop)),
+      catalog: JSON.parse(JSON.stringify(state.catalog || DEFAULT_CATALOG)),
       orders: JSON.parse(JSON.stringify(state.orders || [])),
       customers: JSON.parse(JSON.stringify(state.customers || [])),
       payments: JSON.parse(JSON.stringify(state.payments || [])),
@@ -965,6 +1044,7 @@
 
     if (cached) {
       state.shop = Object.assign({}, state.shop, cached.shop, { apiBaseUrl: base });
+      state.catalog = Array.isArray(cached.catalog) && cached.catalog.length >= 0 ? cached.catalog : JSON.parse(JSON.stringify(DEFAULT_CATALOG));
       state.orders = cached.orders || [];
       state.customers = cached.customers || [];
       state.payments = cached.payments || [];
@@ -976,11 +1056,14 @@
         name: targetMeta.appLabel || targetMeta.name,
         appLabel: targetMeta.appLabel || targetMeta.name,
         prefix: targetMeta.prefix || "JB",
-        phone: targetMeta.phone || state.shop.phone,
+        phone: targetMeta.contactPhone || targetMeta.phone || state.shop.phone,
+        contactPhone: targetMeta.contactPhone || targetMeta.phone || state.shop.contactPhone,
+        address: targetMeta.address || "",
         subscriptionPlan: targetMeta.subscriptionPlan || state.shop.subscriptionPlan,
         subscriptionStatus: targetMeta.subscriptionStatus || state.shop.subscriptionStatus,
         expiresAt: targetMeta.expiresAt || state.shop.expiresAt
       });
+      state.catalog = JSON.parse(JSON.stringify(DEFAULT_CATALOG));
       state.orders = [];
       state.customers = [];
       state.payments = [];
@@ -1013,6 +1096,7 @@
         let errMsg = "Store switching is locked or target store reached max logged-in staff.";
         try { const ed = await res.json(); if (ed && ed.message) errMsg = ed.message; } catch (e) {}
         state.shop = prevSnapshot.shop;
+        state.catalog = prevSnapshot.catalog;
         state.orders = prevSnapshot.orders;
         state.customers = prevSnapshot.customers;
         state.payments = prevSnapshot.payments;
@@ -1032,13 +1116,22 @@
       if (res.ok) {
         const data = await res.json();
         if (data.ok && data.shop) {
-          Object.assign(state.shop, data.shop, {
+          const switchedCatalog = Array.isArray(data.shop.catalog) ? data.shop.catalog : null;
+          const cleanRemoteShop = Object.assign({}, data.shop);
+          delete cleanRemoteShop.catalog;
+          Object.assign(state.shop, cleanRemoteShop, {
             id: Number(data.shop.id) || nextId,
             name: data.shop.appLabel || data.shop.name,
             appLabel: data.shop.appLabel || data.shop.name,
+            contactPhone: data.shop.contactPhone || data.shop.phone || state.shop.contactPhone,
+            phone: data.shop.contactPhone || data.shop.phone || state.shop.phone,
+            address: data.shop.address != null ? data.shop.address : (state.shop.address || ""),
             authToken: data.token || prevToken,
             apiBaseUrl: base
           });
+          if (switchedCatalog) {
+            state.catalog = switchedCatalog;
+          }
           document.title = state.shop.name;
           if (data.plan_limits) state.planLimits = data.plan_limits;
           if (Array.isArray(data.staff_members)) state.staffMembers = data.staff_members;
@@ -1298,6 +1391,37 @@
           if (pull.shop.nextSeq && pull.shop.nextSeq > state.shop.nextSeq) {
             state.shop.nextSeq = pull.shop.nextSeq;
             changed = true;
+          }
+          const hasQueuedShopProfile = (state.syncQueue || []).some(op => op.entity_type === "shop_profile");
+          if (!hasQueuedShopProfile) {
+            if (typeof pull.shop.address === "string" && pull.shop.address !== (state.shop.address || "")) {
+              if (pull.shop.address || !isOwnerRole()) {
+                state.shop.address = pull.shop.address;
+                changed = true;
+              }
+            }
+            const remoteCPhone = (pull.shop.contactPhone || pull.shop.phone || "").split("#")[0].trim();
+            if (remoteCPhone && (remoteCPhone !== state.shop.contactPhone || remoteCPhone !== state.shop.phone)) {
+              state.shop.contactPhone = remoteCPhone;
+              state.shop.phone = remoteCPhone;
+              changed = true;
+            }
+            if (typeof pull.shop.vatReg === "string" && pull.shop.vatReg !== (state.shop.vatReg || "")) {
+              state.shop.vatReg = pull.shop.vatReg;
+              changed = true;
+            }
+            if (pull.shop.vatRate != null && Number(pull.shop.vatRate) !== Number(state.shop.vatRate)) {
+              state.shop.vatRate = Number(pull.shop.vatRate);
+              changed = true;
+            }
+            if (Array.isArray(pull.shop.catalog)) {
+              const prevCat = JSON.stringify(state.catalog || []);
+              const nextCat = JSON.stringify(pull.shop.catalog);
+              if (prevCat !== nextCat) {
+                state.catalog = pull.shop.catalog;
+                changed = true;
+              }
+            }
           }
         }
 
@@ -1879,6 +2003,7 @@
       '<div class="container">' + bodyHtml + '</div>' +
       renderBottomNav() +
       (ui.showStoreSwitcherModal && allowSwitcher ? renderStoreSwitcherModal() : '') +
+      (ui.catalogModalItem ? renderCatalogItemModal(ui.catalogModalItem) : '') +
       (ui.activeReceiptOrder ? renderReceiptModal(ui.activeReceiptOrder) : '') +
       (ui.activePaymentOrder ? renderPaymentModal(ui.activePaymentOrder) : '') +
       (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '') +
@@ -2194,23 +2319,38 @@
               ) : '') +
             '</div>' +
           '</div>' +
-          '<div class="garment-grid">' +
-            state.catalog.map(item => {
-              const inCart = ui.cart.find(c => c.id === item.id);
-              const name = item.en;
-              const svc = item.svcEn;
-              return (
-                '<button class="garment-btn ' + (inCart ? 'active' : '') + '" data-add-garment="' + item.id + '">' +
-                  (inCart ? '<span class="garment-badge">' + (item.unit === "per_kg" ? inCart.qty.toFixed(1) + ' kg' : inCart.qty) + '</span>' : '') +
-                  '<div style="font-weight:800;font-size:15px">' + escapeHtml(name) + '</div>' +
-                  '<div>' +
-                    '<div style="font-size:11px;color:var(--slate-500)">' + escapeHtml(svc) + '</div>' +
-                    '<div style="font-size:13px;font-weight:800;color:var(--green);margin-top:3px">' + fmtMoney(item.rate) + '/' + (item.unit === "per_kg" ? "kg" : "pc") + '</div>' +
-                  '</div>' +
-                '</button>'
-              );
-            }).join("") +
+          '<div class="row-between" style="margin:12px 0 8px;flex-wrap:wrap;gap:6px">' +
+            '<strong style="font-size:14px">Garments & Services (Tap Tile to Add)</strong>' +
+            (isOwnerRole() && !isReadOnly()
+              ? '<button type="button" class="btn btn-primary btn-sm" id="btn-pos-add-catalog" style="min-height:36px;padding:5px 12px;font-size:12px">＋ Add Item / Service</button>'
+              : '') +
           '</div>' +
+          (state.catalog.length === 0
+            ? '<div class="card" style="text-align:center;color:var(--slate-500);font-size:13px">No items/services yet. ' + (isOwnerRole() ? 'Tap <b>＋ Add Item / Service</b> above to add your laundry services and prices.' : 'Ask the Store Owner to add laundry items & prices.') + '</div>'
+            : '<div class="garment-grid">' +
+                state.catalog.map(item => {
+                  const inCart = ui.cart.find(c => c.id === item.id);
+                  const name = item.en;
+                  const svc = item.svcEn;
+                  return (
+                    '<div class="garment-btn ' + (inCart ? 'active' : '') + '" data-add-garment="' + item.id + '" role="button" tabindex="0">' +
+                      (inCart ? '<span class="garment-badge">' + (item.unit === "per_kg" ? inCart.qty.toFixed(1) + ' kg' : inCart.qty) + '</span>' : '') +
+                      '<div style="font-weight:800;font-size:15px;padding-inline-end:' + (inCart ? '44px' : '0') + '">' + escapeHtml(name) + '</div>' +
+                      '<div>' +
+                        '<div style="font-size:11px;color:var(--slate-500)">' + escapeHtml(svc) + '</div>' +
+                        '<div style="font-size:13px;font-weight:800;color:var(--green);margin-top:3px">' + fmtMoney(item.rate) + '/' + (item.unit === "per_kg" ? "kg" : "pc") + '</div>' +
+                        (isOwnerRole() && !isReadOnly() ? (
+                          '<div style="display:flex;gap:5px;margin-top:8px;padding-top:6px;border-top:1px dashed var(--slate-200)">' +
+                            '<button type="button" class="btn btn-outline btn-sm" data-pos-edit-cat="' + item.id + '" style="flex:1;min-height:30px;padding:3px 6px;font-size:11px">✏️ Edit</button>' +
+                            '<button type="button" class="btn btn-rose btn-sm" data-pos-del-cat="' + item.id + '" style="min-height:30px;padding:3px 8px;font-size:11px" title="Delete Item / Service">🗑️</button>' +
+                          '</div>'
+                        ) : '') +
+                      '</div>' +
+                    '</div>'
+                  );
+                }).join("") +
+              '</div>'
+          ) +
         '</div>' +
         '<div class="card">' +
           '<div class="row-between" style="margin-bottom:10px">' +
@@ -2642,9 +2782,20 @@
       (isOwner ? renderOwnerStaffManagementCard() : '') +
       renderFreeAutoMessagingCard(isOwner) +
       '<div class="card">' +
-        '<strong>Shop Configuration & Thermal Printer (PhP ₱)</strong>' +
+        '<strong>Shop Configuration, Receipt Address & Thermal Printer (PhP ₱)</strong>' +
         '<div class="field" style="margin-top:10px"><label>App / Shop Brand Label ' + (JB_BUILD_CONFIG.productionSaasMode ? '(Personalized via JB Admin Panel)' : '') + '</label>' +
           '<input class="input" id="set-shop-name" value="' + escapeHtml(state.shop.name) + '" ' + (!isOwner || JB_BUILD_CONFIG.productionSaasMode ? 'disabled' : '') + '>' +
+        '</div>' +
+        '<div class="field"><label>Shop Address (Printed on Customer Receipts) *</label>' +
+          '<input class="input" id="set-shop-address" placeholder="e.g. Unit 2, Poblacion St., Brgy. San Antonio, Quezon City" value="' + escapeHtml(state.shop.address || "") + '" ' + (!isOwner ? 'disabled' : '') + '>' +
+        '</div>' +
+        '<div class="row" style="flex-wrap:wrap">' +
+          '<div class="field" style="flex:1;min-width:170px"><label>Shop Contact Number (Printed on Receipts) *</label>' +
+            '<input class="input" id="set-shop-phone" type="tel" placeholder="e.g. 09171234567" value="' + escapeHtml(getReceiptShopPhone(null)) + '" ' + (!isOwner ? 'disabled' : '') + '>' +
+          '</div>' +
+          '<div class="field" style="flex:1;min-width:170px"><label>TIN / VAT Reg. No. (Optional)</label>' +
+            '<input class="input" id="set-shop-vatreg" placeholder="Optional TIN / VAT Reg" value="' + escapeHtml(state.shop.vatReg || "") + '" ' + (!isOwner ? 'disabled' : '') + '>' +
+          '</div>' +
         '</div>' +
         '<div class="row">' +
           '<div class="field" style="flex:1"><label>VAT Rate (%)</label><input class="input" id="set-vat" type="number" step="0.5" value="' + state.shop.vatRate + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
@@ -2658,7 +2809,7 @@
         (!JB_BUILD_CONFIG.productionSaasMode
           ? '<div class="field"><label>Cloud Backend Sync API URL</label><input class="input" id="set-api-url" placeholder="https://your-app.onrender.com/api/v1" value="' + escapeHtml(state.shop.apiBaseUrl) + '" ' + (!isOwner ? 'disabled' : '') + '></div>'
           : '<input type="hidden" id="set-api-url" value="' + escapeHtml(JB_BUILD_CONFIG.lockedCloudApiUrl) + '">') +
-        (isOwner ? '<button class="btn btn-primary btn-sm" id="btn-save-shop-settings">Save Shop Settings</button>' : '') +
+        (isOwner ? '<button class="btn btn-primary btn-sm" id="btn-save-shop-settings">💾 Save Shop Address, Contact & Receipt Settings</button>' : '') +
       '</div>' +
       '<div class="card">' +
         '<strong>LaundryExpress POS SaaS Subscription (PhP ₱)</strong>' +
@@ -2672,15 +2823,23 @@
       '</div>' +
       (isOwner ? (
         '<div class="card">' +
-          '<strong>Garment & Service Price Setup</strong>' +
-          '<div class="row" style="margin-top:8px">' +
-            '<input class="input" id="cat-new-name" placeholder="Garment (e.g. Jacket)">' +
-            '<input class="input" id="cat-new-svc" value="Washing & Ironing" placeholder="Service">' +
+          '<div class="row-between" style="flex-wrap:wrap;gap:6px">' +
+            '<strong>Garment & Service Price Setup (Also editable in New Billing)</strong>' +
+            '<button type="button" class="btn btn-primary btn-sm" id="btn-set-open-add-cat">＋ Add Item / Service</button>' +
           '</div>' +
-          '<div class="row" style="margin-top:8px">' +
-            '<select class="input" id="cat-new-unit"><option value="per_piece">Per Piece</option><option value="per_kg">Per Kilo</option></select>' +
-            '<input class="input" id="cat-new-rate" type="number" step="0.01" placeholder="Rate">' +
-            '<button class="btn btn-green btn-sm" id="btn-add-catalog" style="min-height:46px">＋ Add</button>' +
+          '<div style="margin-top:8px">' +
+            (state.catalog.length === 0
+              ? '<div style="font-size:12px;color:var(--slate-500);padding:8px 0">No items/services configured.</div>'
+              : state.catalog.map(it =>
+                  '<div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:13px;gap:8px">' +
+                    '<div><b>' + escapeHtml(it.en) + '</b> <span style="color:var(--slate-500)">(' + escapeHtml(it.svcEn) + ')</span> · <b style="color:var(--green)">' + fmtMoney(it.rate) + '/' + (it.unit === "per_kg" ? "kg" : "pc") + '</b></div>' +
+                    '<div class="row">' +
+                      '<button type="button" class="btn btn-outline btn-sm" data-pos-edit-cat="' + it.id + '" style="min-height:32px;padding:3px 9px;font-size:12px">✏️ Edit</button>' +
+                      '<button type="button" class="btn btn-rose btn-sm" data-pos-del-cat="' + it.id + '" style="min-height:32px;padding:3px 9px;font-size:12px">🗑️</button>' +
+                    '</div>' +
+                  '</div>'
+                ).join("")
+            ) +
           '</div>' +
         '</div>'
       ) : '') +
@@ -2714,8 +2873,46 @@
     ).join("") + '</nav>';
   }
 
+  function renderCatalogItemModal(modalItem) {
+    return (
+      '<div class="modal-backdrop" id="modal-catalog-bg" style="z-index:95">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div class="row-between" style="margin-bottom:10px">' +
+            '<strong>' + (modalItem.isNew ? '＋ Add Item / Service & Price' : '✏️ Edit Item, Service & Price') + '</strong>' +
+            '<button type="button" class="btn btn-outline btn-sm" id="btn-cat-modal-close">✕</button>' +
+          '</div>' +
+          '<div class="field"><label>Item / Garment Name *</label>' +
+            '<input class="input" id="cat-modal-name" placeholder="e.g. Regular Load (Kg), Shirt / Polo, Comforter" value="' + escapeHtml(modalItem.en || "") + '">' +
+          '</div>' +
+          '<div class="field"><label>Service Type / Description *</label>' +
+            '<input class="input" id="cat-modal-svc" placeholder="e.g. Washing & Ironing, Wash Dry & Fold, Dry Cleaning" value="' + escapeHtml(modalItem.svcEn || "Washing & Ironing") + '">' +
+          '</div>' +
+          '<div class="row">' +
+            '<div class="field" style="flex:1"><label>Pricing Unit</label>' +
+              '<select class="input" id="cat-modal-unit">' +
+                '<option value="per_piece" ' + (modalItem.unit !== "per_kg" ? 'selected' : '') + '>Per Piece (pc)</option>' +
+                '<option value="per_kg" ' + (modalItem.unit === "per_kg" ? 'selected' : '') + '>Per Kilo (kg)</option>' +
+              '</select>' +
+            '</div>' +
+            '<div class="field" style="flex:1"><label>Price (PhP ₱) *</label>' +
+              '<input class="input" id="cat-modal-rate" type="number" step="0.01" min="0" placeholder="e.g. 35.00" value="' + (modalItem.rate !== "" && modalItem.rate != null ? modalItem.rate : "") + '">' +
+            '</div>' +
+          '</div>' +
+          '<button type="button" class="btn btn-green" id="btn-cat-modal-save" style="margin-top:6px">💾 Save Item & Price</button>' +
+          (!modalItem.isNew ? '<button type="button" class="btn btn-rose" id="btn-cat-modal-delete" style="margin-top:8px">🗑️ Delete Item / Service</button>' : '') +
+          '<button type="button" class="btn btn-outline" id="btn-cat-modal-cancel" style="margin-top:8px">Cancel</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
   function renderReceiptModal(order) {
     const wClass = state.shop.paperWidth >= 80 ? "w80" : "w58";
+    const recShopName = order.shopName || state.shop.name || "LaundryExpress POS";
+    const recAddress = getReceiptShopAddress(order);
+    const recPhone = getReceiptShopPhone(order);
+    const missingHeaderInfo = (!recAddress || !recPhone) && isOwnerRole();
+
     return (
       '<div class="modal-backdrop" id="modal-close-bg">' +
         '<div class="modal" onclick="event.stopPropagation()">' +
@@ -2723,11 +2920,21 @@
             '<strong>Thermal Receipt (' + state.shop.paperWidth + 'mm)</strong>' +
             '<button class="btn btn-outline btn-sm" id="btn-close-receipt">✕</button>' +
           '</div>' +
+          (missingHeaderInfo ? (
+            '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:12px;padding:10px 12px;margin-top:10px;font-size:12px">' +
+              '<div style="font-weight:800;margin-bottom:6px">📍 Set Shop Address & Contact No. for Receipt Header:</div>' +
+              '<input class="input" id="rec-quick-addr" placeholder="Shop Address (e.g. 123 Rizal St., Quezon City)" value="' + escapeHtml(recAddress) + '" style="min-height:38px;padding:6px 10px;margin-bottom:6px;font-size:13px">' +
+              '<div class="row">' +
+                '<input class="input" id="rec-quick-phone" type="tel" placeholder="Shop Contact No. (e.g. 09171234567)" value="' + escapeHtml(recPhone) + '" style="min-height:38px;padding:6px 10px;font-size:13px;flex:1">' +
+                '<button type="button" class="btn btn-primary btn-sm" id="btn-rec-save-header" style="min-height:38px;white-space:nowrap">💾 Save</button>' +
+              '</div>' +
+            '</div>'
+          ) : '') +
           '<div id="printable-receipt" class="receipt-paper ' + wClass + '">' +
-            '<div style="text-align:center;font-weight:800;font-size:15px">' + escapeHtml(state.shop.name) + '</div>' +
-            '<div style="text-align:center;font-size:11px">' + escapeHtml(state.shop.address) + '</div>' +
-            '<div style="text-align:center;font-size:11px">Tel: ' + escapeHtml(state.shop.phone) + '</div>' +
-            (state.shop.vatReg ? '<div style="text-align:center;font-size:11px">VAT: ' + escapeHtml(state.shop.vatReg) + '</div>' : '') +
+            '<div style="text-align:center;font-weight:800;font-size:15px">' + escapeHtml(recShopName) + '</div>' +
+            (recAddress ? '<div style="text-align:center;font-size:11px;margin-top:2px">' + escapeHtml(recAddress) + '</div>' : '') +
+            (recPhone ? '<div style="text-align:center;font-size:11px;margin-top:2px">Contact No.: ' + escapeHtml(recPhone) + '</div>' : '') +
+            (state.shop.vatReg ? '<div style="text-align:center;font-size:11px;margin-top:1px">TIN/VAT: ' + escapeHtml(state.shop.vatReg) + '</div>' : '') +
             '<hr style="border:none;border-top:1px dashed #000">' +
             '<div>Order No: <b>' + escapeHtml(order.orderNumber) + '</b></div>' +
             '<div>Invoice: ' + escapeHtml(order.invoiceNumber) + '</div>' +
@@ -2898,20 +3105,29 @@
           });
           const data = await res.json();
           if (res.ok && data.ok) {
-            if (Number(state.shop.id) !== Number(data.shop.id) || state.shop.phone !== data.shop.phone) {
+            if (Number(state.shop.id) !== Number(data.shop.id)) {
               state.orders = [];
               state.customers = [];
               state.payments = [];
               state.notifications = [];
               state.syncQueue = [];
             }
-            Object.assign(state.shop, data.shop, {
+            const loginCatalog = Array.isArray(data.shop.catalog) ? data.shop.catalog : null;
+            const cleanLoginShop = Object.assign({}, data.shop);
+            delete cleanLoginShop.catalog;
+            Object.assign(state.shop, cleanLoginShop, {
               id: Number(data.shop.id) || 0,
               name: data.shop.appLabel || data.shop.name,
               appLabel: data.shop.appLabel || data.shop.name,
+              contactPhone: data.shop.contactPhone || data.shop.phone || state.shop.contactPhone,
+              phone: data.shop.contactPhone || data.shop.phone || state.shop.phone,
+              address: data.shop.address != null ? data.shop.address : (state.shop.address || ""),
               authToken: data.token,
               apiBaseUrl: base
             });
+            if (loginCatalog) {
+              state.catalog = loginCatalog;
+            }
             if (data.plan_limits) state.planLimits = data.plan_limits;
             state.staffMembers = Array.isArray(data.staff_members) ? data.staff_members : [];
             state.activeSessions = Array.isArray(data.active_sessions) ? data.active_sessions : [];
@@ -3041,12 +3257,115 @@
     const autoSmsChk = document.getElementById("pos-auto-sms");
     if (autoSmsChk) autoSmsChk.onchange = () => { ui.autoOpenSmsOnSave = autoSmsChk.checked; };
 
+    const posAddCatBtn = document.getElementById("btn-pos-add-catalog");
+    if (posAddCatBtn) posAddCatBtn.onclick = () => {
+      if (!isOwnerRole()) return;
+      ui.catalogModalItem = { isNew: true, id: Date.now(), en: "", svcEn: "Washing & Ironing", unit: "per_piece", rate: "" };
+      render();
+    };
+
+    const setOpenAddCatBtn = document.getElementById("btn-set-open-add-cat");
+    if (setOpenAddCatBtn) setOpenAddCatBtn.onclick = () => {
+      if (!isOwnerRole()) return;
+      ui.catalogModalItem = { isNew: true, id: Date.now(), en: "", svcEn: "Washing & Ironing", unit: "per_piece", rate: "" };
+      render();
+    };
+
+    function deleteCatalogItemById(itemId) {
+      if (!isOwnerRole()) return;
+      const target = state.catalog.find(c => Number(c.id) === Number(itemId));
+      if (!target) return;
+      if (typeof confirm === "function" && !confirm("Delete item/service \"" + target.en + "\" (" + fmtMoney(target.rate) + ")?")) {
+        return;
+      }
+      state.catalog = state.catalog.filter(c => Number(c.id) !== Number(itemId));
+      ui.cart = ui.cart.filter(c => Number(c.id) !== Number(itemId));
+      ui.catalogModalItem = null;
+      syncShopProfileAndCatalog();
+      render();
+      toast("Deleted " + target.en);
+    }
+
+    document.querySelectorAll("[data-pos-edit-cat]").forEach(btn => {
+      btn.onclick = (ev) => {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        if (!isOwnerRole()) return;
+        const id = Number(btn.getAttribute("data-pos-edit-cat"));
+        const cat = state.catalog.find(c => Number(c.id) === id);
+        if (!cat) return;
+        ui.catalogModalItem = {
+          isNew: false,
+          id: cat.id,
+          en: cat.en,
+          svcEn: cat.svcEn,
+          unit: cat.unit,
+          rate: cat.rate
+        };
+        render();
+      };
+    });
+
+    document.querySelectorAll("[data-pos-del-cat]").forEach(btn => {
+      btn.onclick = (ev) => {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        const id = Number(btn.getAttribute("data-pos-del-cat"));
+        deleteCatalogItemById(id);
+      };
+    });
+
+    const catModalBg = document.getElementById("modal-catalog-bg");
+    const catModalClose = document.getElementById("btn-cat-modal-close");
+    const catModalCancel = document.getElementById("btn-cat-modal-cancel");
+    if (catModalBg) catModalBg.onclick = () => { ui.catalogModalItem = null; render(); };
+    if (catModalClose) catModalClose.onclick = () => { ui.catalogModalItem = null; render(); };
+    if (catModalCancel) catModalCancel.onclick = () => { ui.catalogModalItem = null; render(); };
+
+    const catModalSave = document.getElementById("btn-cat-modal-save");
+    if (catModalSave) catModalSave.onclick = () => {
+      if (!isOwnerRole() || !ui.catalogModalItem) return;
+      const nameVal = (document.getElementById("cat-modal-name").value || "").trim();
+      const svcVal = (document.getElementById("cat-modal-svc").value || "").trim() || "Washing & Ironing";
+      const unitVal = document.getElementById("cat-modal-unit").value === "per_kg" ? "per_kg" : "per_piece";
+      const rateVal = roundDec(document.getElementById("cat-modal-rate").value);
+      if (!nameVal) { toast("Please enter the Item / Garment name."); return; }
+      if (rateVal <= 0) { toast("Please enter a valid price greater than ₱0.00."); return; }
+
+      if (ui.catalogModalItem.isNew) {
+        const newId = Date.now();
+        state.catalog.push({ id: newId, en: nameVal, svcEn: svcVal, unit: unitVal, rate: rateVal });
+        toast("Added " + nameVal + " (" + fmtMoney(rateVal) + ")");
+      } else {
+        const targetId = Number(ui.catalogModalItem.id);
+        const idx = state.catalog.findIndex(c => Number(c.id) === targetId);
+        if (idx >= 0) {
+          state.catalog[idx] = { id: targetId, en: nameVal, svcEn: svcVal, unit: unitVal, rate: rateVal };
+        }
+        const cartLine = ui.cart.find(c => Number(c.id) === targetId);
+        if (cartLine) {
+          cartLine.name = nameVal;
+          cartLine.svc = svcVal;
+          cartLine.unit = unitVal;
+          cartLine.rate = rateVal;
+        }
+        toast("Updated " + nameVal + " (" + fmtMoney(rateVal) + ")");
+      }
+      ui.catalogModalItem = null;
+      syncShopProfileAndCatalog();
+      render();
+    };
+
+    const catModalDel = document.getElementById("btn-cat-modal-delete");
+    if (catModalDel) catModalDel.onclick = () => {
+      if (!ui.catalogModalItem || ui.catalogModalItem.isNew) return;
+      deleteCatalogItemById(ui.catalogModalItem.id);
+    };
+
     document.querySelectorAll("[data-add-garment]").forEach(btn => {
       btn.onclick = () => {
         const id = Number(btn.getAttribute("data-add-garment"));
-        const cat = state.catalog.find(c => c.id === id);
+        const cat = state.catalog.find(c => Number(c.id) === id);
         if (!cat) return;
-        const ex = ui.cart.find(c => c.id === id);
+        const ex = ui.cart.find(c => Number(c.id) === id);
         if (ex) ex.qty = roundDec(ex.qty + 1);
         else ui.cart.push({ id: cat.id, name: cat.en, svc: cat.svcEn, unit: cat.unit, rate: cat.rate, qty: 1 });
         render();
@@ -3125,6 +3444,9 @@
         id: "ord-" + Date.now(),
         orderNumber: orderNo,
         invoiceNumber: invNo,
+        shopName: state.shop.name,
+        shopAddress: getReceiptShopAddress(null),
+        shopPhone: getReceiptShopPhone(null),
         customerId: cust ? cust.id : null,
         customerName: cust ? cust.name : (ui.walkInName.trim() || "Walk-in Customer"),
         customerMobile: cust ? cust.mobile : ui.walkInMobile.trim(),
@@ -3374,14 +3696,24 @@
         state.shop.name = document.getElementById("set-shop-name").value.trim() || state.shop.name;
         state.shop.appLabel = state.shop.name;
       }
+      const addrInp = document.getElementById("set-shop-address");
+      const phInp = document.getElementById("set-shop-phone");
+      const vrInp = document.getElementById("set-shop-vatreg");
+      if (addrInp) state.shop.address = addrInp.value.trim();
+      if (phInp) {
+        const cleanPh = phInp.value.trim();
+        state.shop.contactPhone = cleanPh;
+        if (cleanPh) state.shop.phone = cleanPh;
+      }
+      if (vrInp) state.shop.vatReg = vrInp.value.trim();
       state.shop.currency = "PHP";
       state.shop.decimals = 2;
       state.shop.vatRate = Number(document.getElementById("set-vat").value) || 0;
       state.shop.paperWidth = Number(document.getElementById("set-paper").value) || 58;
       state.shop.apiBaseUrl = document.getElementById("set-api-url").value.trim();
-      persist();
+      syncShopProfileAndCatalog();
       render();
-      toast("Shop settings updated!");
+      toast("Shop address, contact number & receipt settings saved!");
     };
 
     const simExpBtn = document.getElementById("btn-sim-expire");
@@ -3389,19 +3721,6 @@
       state.shop.subscriptionStatus = isReadOnly() ? "active" : "expired_readonly";
       persist();
       render();
-    };
-
-    const addCatBtn = document.getElementById("btn-add-catalog");
-    if (addCatBtn) addCatBtn.onclick = () => {
-      const n = document.getElementById("cat-new-name").value.trim();
-      const s = document.getElementById("cat-new-svc").value.trim() || "Washing";
-      const u = document.getElementById("cat-new-unit").value;
-      const r = Number(document.getElementById("cat-new-rate").value) || 0;
-      if (!n || r <= 0) { toast("Enter garment name and rate."); return; }
-      state.catalog.push({ id: Date.now(), en: n, svcEn: s, unit: u, rate: r });
-      persist();
-      render();
-      toast("Added " + n);
     };
 
     const checkUpdBtn = document.getElementById("btn-check-update");
@@ -3560,6 +3879,27 @@
     const closeBg = document.getElementById("modal-close-bg");
     if (closeRec) closeRec.onclick = () => { ui.activeReceiptOrder = null; render(); };
     if (closeBg) closeBg.onclick = () => { ui.activeReceiptOrder = null; render(); };
+
+    const recSaveHdrBtn = document.getElementById("btn-rec-save-header");
+    if (recSaveHdrBtn) recSaveHdrBtn.onclick = () => {
+      const aInp = document.getElementById("rec-quick-addr");
+      const pInp = document.getElementById("rec-quick-phone");
+      const newAddr = aInp ? aInp.value.trim() : "";
+      const newPh = pInp ? pInp.value.trim() : "";
+      if (!newAddr && !newPh) { toast("Enter your Shop Address and Contact No."); return; }
+      if (newAddr) state.shop.address = newAddr;
+      if (newPh) {
+        state.shop.contactPhone = newPh;
+        state.shop.phone = newPh;
+      }
+      if (ui.activeReceiptOrder) {
+        if (newAddr) ui.activeReceiptOrder.shopAddress = newAddr;
+        if (newPh) ui.activeReceiptOrder.shopPhone = newPh;
+      }
+      syncShopProfileAndCatalog();
+      render();
+      toast("Receipt address & contact number updated!");
+    };
 
     const printBtn = document.getElementById("btn-native-print");
     if (printBtn) printBtn.onclick = () => {

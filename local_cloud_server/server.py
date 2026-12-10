@@ -364,6 +364,10 @@ def init_db() -> None:
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS app_label TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS owner_mobile TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS parent_shop_id INTEGER")
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS address TEXT")
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS contact_phone TEXT")
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS vat_reg TEXT")
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS catalog_json TEXT")
             db.execute("ALTER TABLE shop_users ADD COLUMN IF NOT EXISTS permissions_json TEXT")
         else:
             cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
@@ -375,6 +379,14 @@ def init_db() -> None:
                 db.execute("ALTER TABLE shops ADD COLUMN owner_mobile TEXT")
             if "parent_shop_id" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN parent_shop_id INTEGER")
+            if "address" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN address TEXT")
+            if "contact_phone" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN contact_phone TEXT")
+            if "vat_reg" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN vat_reg TEXT")
+            if "catalog_json" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN catalog_json TEXT")
             u_cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shop_users)")}
             if "permissions_json" not in u_cols:
                 db.execute("ALTER TABLE shop_users ADD COLUMN permissions_json TEXT")
@@ -620,14 +632,56 @@ def get_shop_staff_and_sessions(db: DbSession, shop_id: int, max_staff: int) -> 
     return (staff_out, [dict(x) for x in sess_rows])
 
 
+def sanitize_catalog_items(raw_cat: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw_cat, list):
+        return None
+    cleaned: list[dict[str, Any]] = []
+    for idx, it in enumerate(raw_cat):
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("en") or it.get("name") or "").strip()
+        if not name:
+            continue
+        svc = str(it.get("svcEn") or it.get("svc") or "Washing & Ironing").strip() or "Washing & Ironing"
+        unit = "per_kg" if str(it.get("unit") or "").strip() == "per_kg" else "per_piece"
+        try:
+            rate = round(max(0.0, float(it.get("rate") or 0)), 2)
+        except Exception:
+            rate = 0.0
+        try:
+            item_id = int(it.get("id") or (idx + 1))
+        except Exception:
+            item_id = idx + 1
+        cleaned.append({
+            "id": item_id,
+            "en": name[:80],
+            "svcEn": svc[:80],
+            "unit": unit,
+            "rate": rate,
+        })
+    return cleaned
+
+
 def serialize_shop_payload(shop: dict[str, Any], max_staff: int | None = None) -> dict[str, Any]:
     label = shop.get("app_label") or shop["name"]
     disp_phone = clean_display_phone(shop["phone"])
-    out = {
+    contact_ph = (shop.get("contact_phone") or "").strip() or disp_phone
+    addr = (shop.get("address") or "").strip()
+    vat_reg = (shop.get("vat_reg") or "").strip()
+    parsed_cat = None
+    if shop.get("catalog_json"):
+        try:
+            parsed_cat = sanitize_catalog_items(json.loads(shop["catalog_json"]))
+        except Exception:
+            parsed_cat = None
+    out: dict[str, Any] = {
         "id": int(shop["id"]),
         "name": label,
         "appLabel": label,
-        "phone": disp_phone,
+        "phone": contact_ph,
+        "contactPhone": contact_ph,
+        "address": addr,
+        "vatReg": vat_reg,
         "ownerMobile": shop.get("owner_mobile") or disp_phone,
         "prefix": shop["prefix"],
         "nextSeq": shop["next_seq"],
@@ -639,6 +693,8 @@ def serialize_shop_payload(shop: dict[str, Any], max_staff: int | None = None) -
         "expiresAt": shop["expires_at"],
         "graceEndsAt": shop["grace_ends_at"],
     }
+    if parsed_cat is not None:
+        out["catalog"] = parsed_cat
     if max_staff is not None:
         out["maxStaff"] = max_staff
     return out
@@ -844,7 +900,9 @@ def build_linked_stores_performance(
             "isBranch": bool(s.get("parent_shop_id")),
             "parentShopId": s.get("parent_shop_id"),
             "prefix": s["prefix"],
-            "phone": clean_display_phone(s["phone"]),
+            "phone": (s.get("contact_phone") or "").strip() or clean_display_phone(s["phone"]),
+            "contactPhone": (s.get("contact_phone") or "").strip() or clean_display_phone(s["phone"]),
+            "address": (s.get("address") or "").strip(),
             "ownerMobile": s.get("owner_mobile") or clean_display_phone(s["phone"]),
             "subscriptionPlan": s["plan_code"].capitalize(),
             "subscriptionStatus": s["subscription_status"],
@@ -920,7 +978,8 @@ def render_public_order_tracker_html(
 ) -> str:
     esc = html_lib.escape
     shop_title = esc((shop.get("app_label") or shop.get("name") or "LaundryExpress POS") if shop else "LaundryExpress POS")
-    shop_phone = clean_display_phone(shop["phone"]) if shop and shop.get("phone") else ""
+    shop_phone = ((shop.get("contact_phone") or "").strip() or clean_display_phone(shop["phone"])) if shop and shop.get("phone") else ""
+    shop_addr = ((shop.get("address") or "").strip()) if shop else ""
     clean_tel = "".join(ch for ch in shop_phone if ch.isdigit() or ch == "+")
 
     stages_meta = [
@@ -1054,7 +1113,8 @@ def render_public_order_tracker_html(
         <span style="font-size:11px;color:#64748B">Auto-updates 20s</span>
       </div>
       <h1 style="margin:6px 0 2px;font-size:22px">{shop_title}</h1>
-      {f'<div style="font-size:12px;color:#64748B">Shop Contact: {esc(shop_phone)}</div>' if shop_phone else ''}
+      {f'<div style="font-size:12px;color:#475569">{esc(shop_addr)}</div>' if shop_addr else ''}
+      {f'<div style="font-size:12px;color:#64748B">Contact No.: {esc(shop_phone)}</div>' if shop_phone else ''}
       <div style="background:{banner_bg};color:{banner_fg};padding:12px 14px;border-radius:13px;font-weight:800;font-size:14px;margin-top:12px">
         {esc(banner_msg)}
       </div>
@@ -1071,6 +1131,9 @@ def render_public_order_tracker_html(
         <span style="font-size:11px;font-weight:800;padding:3px 9px;border-radius:999px;background:{"#DCFCE7;color:#166534" if bal_amt <= 0.001 else "#FFF1F2;color:#E11D48"}">{p_stat}</span>
       </div>
       <div style="font-size:12px;color:#64748B;line-height:1.6;margin-bottom:10px">
+        Shop: <b style="color:#0F172A">{shop_title}</b><br>
+        {f'Address: <b style="color:#0F172A">{esc(shop_addr)}</b><br>' if shop_addr else ''}
+        {f'Contact No.: <b style="color:#0F172A">{esc(shop_phone)}</b><br>' if shop_phone else ''}
         Customer: <b style="color:#0F172A">{cust_name}</b> {f'({masked_mob})' if masked_mob else ''}<br>
         Invoice: <b>{esc(str(order.get('invoice_number') or ''))}</b><br>
         Received: {ord_date} · Expected Ready: <b style="color:#0F172A">{exp_date}</b><br>
@@ -1787,6 +1850,27 @@ def handle_http_request(
                 staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), max_staff)
                 return json_resp(200, {"ok": True, "plan_limits": limits, "staff_members": staff_list, "active_sessions": sess_list})
 
+            if method == "POST" and path == "/api/v1/owner/shop-profile":
+                new_addr = str(body["address"]).strip()[:220] if "address" in body and body["address"] is not None else (shop.get("address") or "")
+                new_cphone = str(body["contact_phone"]).strip()[:40] if "contact_phone" in body and body["contact_phone"] is not None else (shop.get("contact_phone") or clean_display_phone(shop["phone"]))
+                new_vat_reg = str(body["vat_reg"]).strip()[:60] if "vat_reg" in body and body["vat_reg"] is not None else (shop.get("vat_reg") or "")
+                try:
+                    new_vat_rate = max(0.0, float(body["vat_rate"])) if "vat_rate" in body and body["vat_rate"] is not None else float(shop.get("vat_rate") or 0.0)
+                except Exception:
+                    new_vat_rate = float(shop.get("vat_rate") or 0.0)
+                cat_json_val = shop.get("catalog_json")
+                if "catalog" in body:
+                    sanitized_cat = sanitize_catalog_items(body.get("catalog"))
+                    if sanitized_cat is not None:
+                        cat_json_val = json.dumps(sanitized_cat)
+                db.execute(
+                    "UPDATE shops SET address = ?, contact_phone = ?, vat_reg = ?, vat_rate = ?, catalog_json = ? WHERE id = ?",
+                    (new_addr, new_cphone, new_vat_reg, new_vat_rate, cat_json_val, shop["id"]),
+                )
+                updated_shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (shop["id"],)) or shop
+                updated_shop = resolve_shop_subscription_status(db, updated_shop)
+                return json_resp(200, {"ok": True, "shop": serialize_shop_payload(updated_shop, max_staff)})
+
         return json_resp(404, {"ok": False, "message": "Owner endpoint not found."})
 
     # ---------------- TWO-WAY OFFLINE / ONLINE CLOUD SYNC ----------------
@@ -2130,6 +2214,29 @@ def handle_http_request(
                         )
                     results.append({"operation_uuid": op_uuid, "status": "applied"})
 
+                elif etype == "shop_profile":
+                    can_edit_shop = (not claims) or (str(claims.get("role") or "owner").lower() == "owner")
+                    if can_edit_shop:
+                        new_addr = str(payload["address"]).strip()[:220] if "address" in payload and payload["address"] is not None else (shop.get("address") or "")
+                        new_cphone = str(payload["contactPhone"]).strip()[:40] if "contactPhone" in payload and payload["contactPhone"] is not None else (shop.get("contact_phone") or clean_display_phone(shop["phone"]))
+                        new_vat_reg = str(payload["vatReg"]).strip()[:60] if "vatReg" in payload and payload["vatReg"] is not None else (shop.get("vat_reg") or "")
+                        try:
+                            new_vat_rate = max(0.0, float(payload["vatRate"])) if "vatRate" in payload and payload["vatRate"] is not None else float(shop.get("vat_rate") or 0.0)
+                        except Exception:
+                            new_vat_rate = float(shop.get("vat_rate") or 0.0)
+                        cat_json_val = shop.get("catalog_json")
+                        if "catalog" in payload:
+                            sanitized_cat = sanitize_catalog_items(payload.get("catalog"))
+                            if sanitized_cat is not None:
+                                cat_json_val = json.dumps(sanitized_cat)
+                        db.execute(
+                            "UPDATE shops SET address = ?, contact_phone = ?, vat_reg = ?, vat_rate = ?, catalog_json = ? WHERE id = ?",
+                            (new_addr, new_cphone, new_vat_reg, new_vat_rate, cat_json_val, shop["id"]),
+                        )
+                        results.append({"operation_uuid": op_uuid, "status": "applied"})
+                    else:
+                        results.append({"operation_uuid": op_uuid, "status": "forbidden"})
+
                 db.execute(
                     "INSERT INTO sync_ops (shop_id, operation_uuid, processed_at) VALUES (?, ?, ?) ON CONFLICT (shop_id, operation_uuid) DO NOTHING",
                     (shop["id"], op_uuid, now),
@@ -2374,14 +2481,19 @@ def handle_http_request(
                 if final_parent_id is not None:
                     db.execute("UPDATE shops SET parent_shop_id = ? WHERE parent_shop_id = ?", (final_parent_id, shop_id))
 
+                final_addr = str(body["address"]).strip()[:220] if "address" in body and body["address"] is not None else (s.get("address") or "")
+                final_cphone = str(body["contact_phone"]).strip()[:40] if "contact_phone" in body and body["contact_phone"] is not None else (s.get("contact_phone") or final_owner_mob)
+
                 db.execute(
                     """UPDATE shops
                        SET app_label = ?, name = ?, owner_name = ?, prefix = ?, owner_mobile = ?,
+                           address = ?, contact_phone = ?,
                            plan_code = ?, subscription_status = ?, expires_at = ?, grace_ends_at = ?,
                            is_active = ?, parent_shop_id = ?
                        WHERE id = ?""",
                     (
                         app_label, app_label, final_owner, prefix, final_owner_mob,
+                        final_addr, final_cphone,
                         final_plan, final_status, final_expires, final_grace,
                         1 if final_active else 0, final_parent_id, shop_id,
                     ),
@@ -2523,6 +2635,8 @@ def handle_http_request(
             name = (body.get("name") or "").strip()
             owner_name = (body.get("owner_name") or "Shop Owner").strip()
             phone = clean_display_phone(body.get("phone") or "")
+            contact_phone = (body.get("contact_phone") or phone).strip()
+            address = (body.get("address") or "").strip()[:220]
             pin = (body.get("password") or "1234").strip()
             prefix = (body.get("prefix") or "JB").strip().upper()[:10] or "JB"
             plan_code = (body.get("plan_code") or "trial").strip().lower()
@@ -2531,6 +2645,10 @@ def handle_http_request(
 
             with db_session() as db:
                 shop = create_new_branch_shop(db, phone, name, owner_name, prefix=prefix, plan_code=plan_code)
+                db.execute(
+                    "UPDATE shops SET address = ?, contact_phone = ? WHERE id = ?",
+                    (address, contact_phone, shop["id"]),
+                )
                 pw_hash = hash_password(pin)
                 now = utc_now_iso()
                 # Sync owner password across all branches belonging to this owner mobile so 1 login unlocks all their stores
@@ -2817,6 +2935,8 @@ async function submitEditShopModal(ev) {
     prefix: document.getElementById('ed-prefix').value.trim(),
     owner_name: document.getElementById('ed-owner').value.trim(),
     owner_mobile: document.getElementById('ed-mobile').value.trim(),
+    contact_phone: document.getElementById('ed-cphone').value.trim(),
+    address: document.getElementById('ed-address').value.trim(),
     new_password: document.getElementById('ed-pass').value.trim(),
     plan_code: document.getElementById('ed-plan').value,
     subscription_status: document.getElementById('ed-status').value,
@@ -2883,6 +3003,8 @@ async function registerShop(ev) {
     name: document.getElementById('ns-name').value,
     owner_name: document.getElementById('ns-owner').value,
     phone: document.getElementById('ns-phone').value,
+    contact_phone: document.getElementById('ns-cphone').value || document.getElementById('ns-phone').value,
+    address: document.getElementById('ns-address').value || '',
     password: document.getElementById('ns-pin').value,
     prefix: document.getElementById('ns-prefix').value || 'JB',
     currency: 'PHP',
@@ -3040,7 +3162,9 @@ function renderRoot() {
             <input id="ns-name" placeholder="Personalized App Label (e.g. Suds & Fold)" required>
             <input id="ns-prefix" placeholder="Receipt Prefix (e.g. SF)" value="JB" maxlength="8" required>
             <input id="ns-owner" placeholder="Owner Full Name" required>
-            <input id="ns-phone" placeholder="Login Mobile (e.g. 0917...)" required>
+            <input id="ns-phone" placeholder="Owner Login Mobile (e.g. 0917...)" required>
+            <input id="ns-cphone" placeholder="Shop Contact No. for Receipt (e.g. 0917...)">
+            <input id="ns-address" placeholder="Shop Address for Receipt (e.g. 123 Rizal Ave.)">
             <input id="ns-pin" placeholder="Initial Password / PIN" value="1234" required>
             <select id="ns-plan">${d.plans.map(p => `<option value="${p.code}">${p.code === 'trial' ? `${p.name} — Free 14 Days` : `${p.name} (₱${p.monthly_php.toFixed(2)}/mo)`}</option>`).join('')}</select>
             <button class="btn btn-primary" type="submit" style="padding:10px">＋ Create Shop Account</button>
@@ -3210,6 +3334,16 @@ function renderEditShopModalHtml(d) {
           <div>
             <label class="adm-lbl">Owner Login Mobile</label>
             <input id="ed-mobile" value="${(s.owner_mobile || s.display_phone || s.phone || '').replace(/"/g, '&quot;')}" style="width:100%" required>
+          </div>
+        </div>
+        <div class="adm-grid2">
+          <div>
+            <label class="adm-lbl">Shop Contact No. (Printed on Receipt)</label>
+            <input id="ed-cphone" value="${(s.contact_phone || s.display_phone || s.owner_mobile || '').replace(/"/g, '&quot;')}" placeholder="e.g. 09171234567" style="width:100%">
+          </div>
+          <div>
+            <label class="adm-lbl">Shop Address (Printed on Receipt)</label>
+            <input id="ed-address" value="${(s.address || '').replace(/"/g, '&quot;')}" placeholder="e.g. Unit 2, Poblacion St., Manila" style="width:100%">
           </div>
         </div>
         <div class="adm-grid2">
