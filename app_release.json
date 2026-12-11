@@ -1,6 +1,6 @@
 {
-    "version_code":  17,
-    "version_name":  "1.0.17",
-    "release_notes":  "Removed automatic SMS sending and SMS permission prompts (manual SMS \u0026 WhatsApp sharing remain optional on demand).",
+    "version_code":  18,
+    "version_name":  "1.0.18",
+    "release_notes":  "Added Plug-and-Play Direct Bluetooth 58mm/80mm ESC/POS Thermal Printing (Goojprt PT-210, MTP-2, Xprinter, Hoin, Sunmi) with scannable thermal QR codes, auto-print option, and cash drawer kick.",
     "force_update":  false
 }

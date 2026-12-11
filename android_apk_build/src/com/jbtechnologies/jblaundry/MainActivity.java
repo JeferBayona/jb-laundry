@@ -1,8 +1,13 @@
 package com.jbtechnologies.jblaundry;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.ProgressDialog;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothSocket;
 import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
@@ -41,6 +46,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -48,13 +54,24 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 
 public class MainActivity extends Activity {
     private static final String CLOUD_ORIGIN = "https://jb-laundry-cloud.onrender.com";
+    private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+    private static final int REQ_BT_PERMISSION = 4201;
+    private static final int REQ_ENABLE_BT = 4202;
 
     private WebView webView;
     private LocalSqliteStore sqliteStore;
@@ -64,6 +81,10 @@ public class MainActivity extends Activity {
     private volatile boolean activityVisible = false;
     private volatile boolean otaCheckInFlight = false;
     private volatile boolean apkDownloadInFlight = false;
+    private volatile boolean btPrintInFlight = false;
+    private volatile String pendingBtReqId = null;
+    private volatile String pendingBtMac = null;
+    private volatile String pendingBtBase64 = null;
     private volatile int dismissedNativeUpdateCode = 0;
     private volatile int activeDialogUpdateCode = 0;
     private AlertDialog activeUpdateDialog = null;
@@ -131,7 +152,7 @@ public class MainActivity extends Activity {
                     startInAppApkUpdate(url, "Latest");
                     return true;
                 }
-                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:"))) {
+                if (url != null && (url.startsWith("https://wa.me/") || url.startsWith("whatsapp://") || url.startsWith("tel:") || url.startsWith("sms:") || url.startsWith("smsto:") || url.startsWith("rawbt:"))) {
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -172,6 +193,356 @@ public class MainActivity extends Activity {
 
         triggerNativeOtaCheck(false);
         notifyJsNetworkOnline();
+        notifyJsBluetoothStateRefresh();
+    }
+
+    private boolean hasBtConnectPermInternal() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
+
+    private void requestBtPermissionInternal() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    List<String> perms = new ArrayList<>();
+                    if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                        perms.add(Manifest.permission.BLUETOOTH_CONNECT);
+                    }
+                    if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                        perms.add(Manifest.permission.BLUETOOTH_SCAN);
+                    }
+                    if (!perms.isEmpty()) {
+                        requestPermissions(perms.toArray(new String[0]), REQ_BT_PERMISSION);
+                    } else {
+                        notifyJsBluetoothStateRefresh();
+                    }
+                }
+            });
+        } else {
+            notifyJsBluetoothStateRefresh();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_BT_PERMISSION) {
+            boolean granted = hasBtConnectPermInternal();
+            notifyJsBluetoothStateRefresh();
+            if (granted && pendingBtBase64 != null && pendingBtMac != null && !pendingBtMac.isEmpty()) {
+                final String rId = pendingBtReqId;
+                final String mac = pendingBtMac;
+                final String b64 = pendingBtBase64;
+                pendingBtReqId = null;
+                pendingBtMac = null;
+                pendingBtBase64 = null;
+                dispatchBluetoothEscPosPrint(rId, mac, b64);
+            } else if (!granted && pendingBtReqId != null) {
+                notifyJsBtPrintResult(pendingBtReqId, false, "", "", "Bluetooth Nearby Devices permission was denied.");
+                pendingBtReqId = null;
+                pendingBtMac = null;
+                pendingBtBase64 = null;
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_ENABLE_BT) {
+            notifyJsBluetoothStateRefresh();
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null && adapter.isEnabled() && pendingBtBase64 != null && pendingBtMac != null && !pendingBtMac.isEmpty()) {
+                final String rId = pendingBtReqId;
+                final String mac = pendingBtMac;
+                final String b64 = pendingBtBase64;
+                pendingBtReqId = null;
+                pendingBtMac = null;
+                pendingBtBase64 = null;
+                dispatchBluetoothEscPosPrint(rId, mac, b64);
+            } else if (pendingBtReqId != null && (adapter == null || !adapter.isEnabled())) {
+                notifyJsBtPrintResult(pendingBtReqId, false, "", "", "Bluetooth is turned off.");
+                pendingBtReqId = null;
+                pendingBtMac = null;
+                pendingBtBase64 = null;
+            }
+        }
+    }
+
+    private void notifyJsBluetoothStateRefresh() {
+        if (!pageLoaded || webView == null) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript("window.__onNativeBtStateChanged && window.__onNativeBtStateChanged()", null);
+                }
+            }
+        });
+    }
+
+    private void notifyJsBtPrintResult(final String reqId, final boolean ok, final String printerName, final String address, final String errorMsg) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null || !pageLoaded) return;
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("reqId", reqId == null ? "" : reqId);
+                    obj.put("ok", ok);
+                    obj.put("printerName", printerName == null ? "" : printerName);
+                    obj.put("address", address == null ? "" : address);
+                    obj.put("error", errorMsg == null ? "" : errorMsg);
+                    String quoted = JSONObject.quote(obj.toString());
+                    webView.evaluateJavascript("window.__onNativeBtPrintResult && window.__onNativeBtPrintResult(" + quoted + ")", null);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    private boolean isLikelyThermalPrinter(String name, BluetoothDevice dev) {
+        try {
+            BluetoothClass btClass = dev.getBluetoothClass();
+            if (btClass != null && btClass.getMajorDeviceClass() == BluetoothClass.Device.Major.IMAGING) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        String lower = (name == null ? "" : name).toLowerCase(Locale.US);
+        String[] hints = new String[]{
+                "printer", "print", "pt-", "pt210", "mtp", "pos", "xp-", "xprinter",
+                "rpp", "thermal", "bt-p", "mht", "hoin", "goojprt", "deli", "bixolon",
+                "epson", "star", "sunmi", "innerprinter", "qs-", "58mm", "80mm", "5802", "5805", "zj-"
+        };
+        for (String h : hints) {
+            if (lower.contains(h)) return true;
+        }
+        return false;
+    }
+
+    private String listPairedBluetoothPrintersInternal() {
+        JSONObject res = new JSONObject();
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null) {
+                res.put("ok", false);
+                res.put("supported", false);
+                res.put("bluetoothEnabled", false);
+                res.put("permissionGranted", false);
+                res.put("devices", new JSONArray());
+                return res.toString();
+            }
+            boolean permOk = hasBtConnectPermInternal();
+            res.put("supported", true);
+            res.put("permissionGranted", permOk);
+            if (!permOk) {
+                res.put("ok", false);
+                res.put("bluetoothEnabled", true);
+                res.put("devices", new JSONArray());
+                return res.toString();
+            }
+            boolean enabled = adapter.isEnabled();
+            res.put("bluetoothEnabled", enabled);
+            if (!enabled) {
+                res.put("ok", false);
+                res.put("devices", new JSONArray());
+                return res.toString();
+            }
+
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            List<JSONObject> items = new ArrayList<>();
+            if (bonded != null) {
+                for (BluetoothDevice dev : bonded) {
+                    if (dev == null) continue;
+                    String addr = dev.getAddress();
+                    if (addr == null || addr.isEmpty()) continue;
+                    String name = dev.getName();
+                    if (name == null || name.trim().isEmpty()) {
+                        name = "Bluetooth Device (" + addr + ")";
+                    }
+                    boolean likely = isLikelyThermalPrinter(name, dev);
+                    JSONObject item = new JSONObject();
+                    item.put("name", name);
+                    item.put("address", addr);
+                    item.put("isPrinterLikely", likely);
+                    items.add(item);
+                }
+            }
+            Collections.sort(items, new Comparator<JSONObject>() {
+                @Override
+                public int compare(JSONObject a, JSONObject b) {
+                    boolean pa = a.optBoolean("isPrinterLikely", false);
+                    boolean pb = b.optBoolean("isPrinterLikely", false);
+                    if (pa != pb) return pa ? -1 : 1;
+                    return a.optString("name", "").compareToIgnoreCase(b.optString("name", ""));
+                }
+            });
+
+            JSONArray arr = new JSONArray();
+            for (JSONObject item : items) {
+                arr.put(item);
+            }
+            res.put("ok", true);
+            res.put("devices", arr);
+            return res.toString();
+        } catch (Exception e) {
+            try {
+                res.put("ok", false);
+                res.put("error", e.getMessage() != null ? e.getMessage() : "Bluetooth query error");
+                res.put("devices", new JSONArray());
+            } catch (Exception ignored) {
+            }
+            return res.toString();
+        }
+    }
+
+    private BluetoothSocket connectRfcommPrinterSocket(BluetoothAdapter adapter, BluetoothDevice device) throws Exception {
+        try {
+            if (adapter.isDiscovering()) {
+                adapter.cancelDiscovery();
+            }
+        } catch (Exception ignored) {
+        }
+
+        Exception lastErr = null;
+        // Attempt 1: Standard SPP RFCOMM UUID (00001101-0000-1000-8000-00805F9B34FB)
+        try {
+            BluetoothSocket s1 = device.createRfcommSocketToServiceRecord(SPP_UUID);
+            s1.connect();
+            return s1;
+        } catch (Exception e1) {
+            lastErr = e1;
+        }
+
+        // Attempt 2: Insecure SPP RFCOMM (used by many inexpensive PT-210 / MTP-2 thermal printer chips)
+        try {
+            BluetoothSocket s2 = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
+            s2.connect();
+            return s2;
+        } catch (Exception e2) {
+            lastErr = e2;
+        }
+
+        // Attempt 3: Direct RFCOMM channel 1 reflection fallback (rescues MTK/JL chips when SDP lookup stalls)
+        try {
+            Method m = device.getClass().getMethod("createRfcommSocket", new Class[]{int.class});
+            BluetoothSocket s3 = (BluetoothSocket) m.invoke(device, 1);
+            if (s3 != null) {
+                s3.connect();
+                return s3;
+            }
+        } catch (Exception e3) {
+            if (lastErr == null) lastErr = e3;
+        }
+
+        throw (lastErr != null ? lastErr : new Exception("Could not open RFCOMM socket to thermal printer."));
+    }
+
+    private void dispatchBluetoothEscPosPrint(final String reqId, final String macAddress, final String base64EscPos) {
+        final String cleanMac = macAddress == null ? "" : macAddress.trim().toUpperCase(Locale.US);
+        if (cleanMac.isEmpty() || !BluetoothAdapter.checkBluetoothAddress(cleanMac)) {
+            notifyJsBtPrintResult(reqId, false, "", cleanMac, "Invalid Bluetooth printer address.");
+            return;
+        }
+        final BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null) {
+            notifyJsBtPrintResult(reqId, false, "", cleanMac, "This device does not have Bluetooth hardware.");
+            return;
+        }
+        if (!hasBtConnectPermInternal()) {
+            pendingBtReqId = reqId;
+            pendingBtMac = cleanMac;
+            pendingBtBase64 = base64EscPos;
+            requestBtPermissionInternal();
+            return;
+        }
+        if (!adapter.isEnabled()) {
+            pendingBtReqId = reqId;
+            pendingBtMac = cleanMac;
+            pendingBtBase64 = base64EscPos;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent enableBt = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+                        startActivityForResult(enableBt, REQ_ENABLE_BT);
+                    } catch (Exception e) {
+                        notifyJsBtPrintResult(reqId, false, "", cleanMac, "Please turn ON Bluetooth in Phone Settings.");
+                    }
+                }
+            });
+            return;
+        }
+        if (btPrintInFlight) {
+            notifyJsBtPrintResult(reqId, false, "", cleanMac, "Printer is currently busy printing — please wait 2 seconds.");
+            return;
+        }
+
+        btPrintInFlight = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                BluetoothSocket socket = null;
+                OutputStream os = null;
+                String pName = cleanMac;
+                try {
+                    byte[] payload = Base64.decode(base64EscPos, Base64.DEFAULT);
+                    if (payload == null || payload.length == 0) {
+                        throw new Exception("Empty ESC/POS receipt data.");
+                    }
+                    BluetoothDevice device = adapter.getRemoteDevice(cleanMac);
+                    try {
+                        if (device.getName() != null && !device.getName().isEmpty()) {
+                            pName = device.getName();
+                        }
+                    } catch (Exception ignored) {
+                    }
+
+                    socket = connectRfcommPrinterSocket(adapter, device);
+                    os = socket.getOutputStream();
+
+                    // Write in 512-byte paced chunks so 2KB-buffer 58mm printers (PT-210 / MTP-2) never overflow on QR bitmaps
+                    int chunkSize = 512;
+                    for (int offset = 0; offset < payload.length; offset += chunkSize) {
+                        int len = Math.min(chunkSize, payload.length - offset);
+                        os.write(payload, offset, len);
+                        os.flush();
+                        if (offset + len < payload.length) {
+                            Thread.sleep(15);
+                        }
+                    }
+                    os.flush();
+                    Thread.sleep(380);
+
+                    final String finalName = pName;
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, "Printed on " + finalName + "!", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                    notifyJsBtPrintResult(reqId, true, pName, cleanMac, "");
+                } catch (final Exception e) {
+                    final String friendly = "Printer not reachable — check that " + pName + " is turned ON, loaded with paper, and within range.";
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, friendly, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                    notifyJsBtPrintResult(reqId, false, pName, cleanMac, friendly);
+                } finally {
+                    btPrintInFlight = false;
+                    try { if (os != null) os.close(); } catch (Exception ignored) {}
+                    try { if (socket != null) socket.close(); } catch (Exception ignored) {}
+                }
+            }
+        }).start();
     }
 
     private void openSmsComposerInternal(final String cleanPhone, final String message) {
@@ -719,6 +1090,65 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        @JavascriptInterface
+        public boolean isBluetoothPrintSupported() {
+            return BluetoothAdapter.getDefaultAdapter() != null;
+        }
+
+        @JavascriptInterface
+        public boolean hasBluetoothPermission() {
+            return hasBtConnectPermInternal();
+        }
+
+        @JavascriptInterface
+        public void requestBluetoothPermission() {
+            requestBtPermissionInternal();
+        }
+
+        @JavascriptInterface
+        public String listPairedBluetoothPrinters() {
+            return listPairedBluetoothPrintersInternal();
+        }
+
+        @JavascriptInterface
+        public void openBluetoothSettings() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent intent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Open Phone Settings -> Bluetooth to pair your printer (PIN: 0000 or 1234).", Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void enableBluetooth() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                        if (adapter != null && !adapter.isEnabled()) {
+                            Intent enableBt = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+                            startActivityForResult(enableBt, REQ_ENABLE_BT);
+                        }
+                    } catch (Exception e) {
+                        openBluetoothSettings();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void printEscPosBluetoothAsync(String reqId, String macAddress, String base64EscPos) {
+            dispatchBluetoothEscPosPrint(reqId, macAddress, base64EscPos);
         }
 
         @JavascriptInterface

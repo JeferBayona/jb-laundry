@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 17 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.17" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 18 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.18" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -291,6 +291,11 @@
         vatEnabled: true,
         vatRate: 12.0,
         paperWidth: 58,
+        btPrinterName: "",
+        btPrinterAddress: "",
+        btPrintQrOnReceipt: true,
+        btOpenCashDrawer: false,
+        btAutoPrintOnSave: false,
         apiBaseUrl: (window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0)
           ? (window.location.origin + "/api/v1")
           : JB_BUILD_CONFIG.lockedCloudApiUrl,
@@ -429,6 +434,9 @@
     activeHistoryCustomer: null,
     catalogModalItem: null,
     showStoreSwitcherModal: false,
+    showPrinterPickerModal: false,
+    btPrintingOrder: false,
+    pendingOrderAfterPrinterPick: null,
     switchingStore: false,
     pendingAppUpdate: null,
     dismissedUpdateCode: 0,
@@ -436,7 +444,13 @@
   };
 
   window.__handleAndroidBack = function() {
-    if (ui.catalogModalItem || ui.showStoreSwitcherModal || ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
+    if (ui.showPrinterPickerModal || ui.catalogModalItem || ui.showStoreSwitcherModal || ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
+      if (ui.showPrinterPickerModal) {
+        ui.showPrinterPickerModal = false;
+        ui.pendingOrderAfterPrinterPick = null;
+        render();
+        return true;
+      }
       ui.catalogModalItem = null;
       ui.showStoreSwitcherModal = false;
       ui.activeReceiptOrder = null;
@@ -1723,6 +1737,434 @@
     return '<svg width="118" height="118" viewBox="0 0 ' + dim + ' ' + dim + '" xmlns="http://www.w3.org/2000/svg" style="background:#fff;border-radius:6px">' + rects + '</svg>';
   }
 
+  // ============================================================================
+  // DIRECT PLUG-AND-PLAY BLUETOOTH ESC/POS 58MM & 80MM THERMAL PRINTER ENGINE
+  // Supports cheap ₱700-₱1,500 Bluetooth printers (Goojprt PT-210, MTP-2/3,
+  // Xprinter, Hoin, Deli, Milestone, Sunmi) via Native Android RFCOMM SPP,
+  // Native iOS CoreBluetooth BLE, Chrome Web Bluetooth BLE, RawBT, & AirPrint/PDF
+  // ============================================================================
+
+  let __webBlePrinterCache = { device: null, characteristic: null };
+
+  function escPosCleanAscii(str) {
+    return String(str == null ? "" : str)
+      .replace(/\u20B1/g, "PHP ")
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u2013\u2014]/g, "-")
+      .replace(/\u00D7/g, "x")
+      .replace(/[^\x20-\x7E]/g, "");
+  }
+
+  function fmtEscPosMoney(amount) {
+    return "P" + Number(amount || 0).toFixed(2);
+  }
+
+  function wrapEscPosLines(text, width) {
+    const clean = escPosCleanAscii(text).trim();
+    if (!clean) return [];
+    const words = clean.split(/\s+/);
+    const lines = [];
+    let cur = "";
+    for (let i = 0; i < words.length; i++) {
+      let w = words[i];
+      while (w.length > width) {
+        if (cur) { lines.push(cur); cur = ""; }
+        lines.push(w.slice(0, width));
+        w = w.slice(width);
+      }
+      if (!cur) {
+        cur = w;
+      } else if (cur.length + 1 + w.length <= width) {
+        cur += " " + w;
+      } else {
+        lines.push(cur);
+        cur = w;
+      }
+    }
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  function escPosTwoCol(left, right, cols) {
+    const l = escPosCleanAscii(left);
+    const r = escPosCleanAscii(right);
+    if (l.length + 1 + r.length <= cols) {
+      return l + " ".repeat(cols - l.length - r.length) + r;
+    }
+    const maxLeft = Math.max(8, cols - r.length - 1);
+    return l.slice(0, maxLeft) + " ".repeat(cols - maxLeft - r.length) + r;
+  }
+
+  function buildEscPosQrRasterBytes(codeText, scaleDots) {
+    const qr = encodeQrMatrix(codeText);
+    const quiet = 3;
+    const totalMods = qr.size + quiet * 2;
+    const scale = scaleDots || 5;
+    const pxWidth = totalMods * scale;
+    const pxHeight = totalMods * scale;
+    const bytesPerRow = Math.ceil(pxWidth / 8);
+    const out = [
+      0x1D, 0x76, 0x30, 0x00,
+      bytesPerRow & 0xFF, (bytesPerRow >> 8) & 0xFF,
+      pxHeight & 0xFF, (pxHeight >> 8) & 0xFF
+    ];
+
+    for (let py = 0; py < pxHeight; py++) {
+      const mr = Math.floor(py / scale) - quiet;
+      const inRow = mr >= 0 && mr < qr.size;
+      for (let bx = 0; bx < bytesPerRow; bx++) {
+        let byteVal = 0;
+        for (let bit = 0; bit < 8; bit++) {
+          const px = bx * 8 + bit;
+          if (px < pxWidth && inRow) {
+            const mc = Math.floor(px / scale) - quiet;
+            if (mc >= 0 && mc < qr.size && qr.grid[mr][mc]) {
+              byteVal |= (1 << (7 - bit));
+            }
+          }
+        }
+        out.push(byteVal);
+      }
+    }
+    return out;
+  }
+
+  function buildEscPosReceiptBytes(order) {
+    const is80 = Number(state.shop.paperWidth) >= 80;
+    const cols = is80 ? 48 : 32;
+    const divider = "-".repeat(cols);
+    const bytes = [];
+
+    function pushRaw(arr) {
+      for (let i = 0; i < arr.length; i++) bytes.push(arr[i] & 0xFF);
+    }
+    function pushText(str) {
+      const s = escPosCleanAscii(str);
+      for (let i = 0; i < s.length; i++) bytes.push(s.charCodeAt(i) & 0x7F);
+    }
+    function pushLine(str) {
+      pushText(str);
+      bytes.push(0x0A);
+    }
+
+    const shopName = (order && order.shopName) || state.shop.name || "LaundryExpress POS";
+    const shopAddr = getReceiptShopAddress(order);
+    const shopPhone = getReceiptShopPhone(order);
+    const vatReg = (state.shop.vatReg || "").trim();
+
+    // 1. Initialize ESC/POS printer
+    pushRaw([0x1B, 0x40]); // ESC @
+    if (state.shop.btOpenCashDrawer) {
+      pushRaw([0x1B, 0x70, 0x00, 0x19, 0xFA]); // ESC p (RJ11 drawer kick pulse)
+    }
+
+    // 2. Centered Shop Header
+    pushRaw([0x1B, 0x61, 0x01]); // Center align
+    pushRaw([0x1B, 0x45, 0x01]); // Bold ON
+    pushRaw([0x1D, 0x21, 0x01]); // Double height
+    wrapEscPosLines(shopName, cols).forEach(ln => pushLine(ln));
+    pushRaw([0x1D, 0x21, 0x00]); // Normal size
+    pushRaw([0x1B, 0x45, 0x00]); // Bold OFF
+
+    if (shopAddr) {
+      wrapEscPosLines(shopAddr, cols).forEach(ln => pushLine(ln));
+    }
+    if (shopPhone) {
+      pushLine("Contact No.: " + shopPhone);
+    }
+    if (vatReg) {
+      pushLine("TIN/VAT: " + vatReg);
+    }
+    pushLine(divider);
+
+    // 3. Order & Customer Metadata (Left aligned)
+    pushRaw([0x1B, 0x61, 0x00]); // Left align
+    pushRaw([0x1B, 0x45, 0x01]);
+    pushLine("Order No : " + (order.orderNumber || "JB-1001"));
+    pushRaw([0x1B, 0x45, 0x00]);
+    pushLine("Invoice  : " + (order.invoiceNumber || ""));
+    pushLine("Date     : " + String(order.orderedAt || new Date().toISOString()).slice(0, 16).replace("T", " "));
+    wrapEscPosLines("Customer : " + (order.customerName || "Walk-in Customer"), cols).forEach(ln => pushLine(ln));
+    if (order.customerMobile) {
+      pushLine("Mobile   : " + order.customerMobile);
+    }
+    if (order.expectedDate) {
+      pushLine("Ready By : " + String(order.expectedDate).slice(0, 10));
+    }
+    pushLine(divider);
+
+    // 4. Itemized Garments & Services
+    const items = Array.isArray(order.items) ? order.items : [];
+    items.forEach(it => {
+      const qtyStr = it.unit === "per_kg" ? (Number(it.qty || 0) + "kg") : String(it.qty || 1);
+      const itemLabel = escPosCleanAscii(it.name || "Laundry") + " x" + qtyStr;
+      const priceStr = fmtEscPosMoney(it.lineTotal);
+      if (itemLabel.length + 1 + priceStr.length <= cols) {
+        pushLine(escPosTwoCol(itemLabel, priceStr, cols));
+      } else {
+        wrapEscPosLines(it.name || "Laundry", cols).forEach(ln => pushLine(ln));
+        pushLine(escPosTwoCol("  " + qtyStr + " @ " + fmtEscPosMoney(it.rate), priceStr, cols));
+      }
+    });
+    pushLine(divider);
+
+    // 5. Totals & Payment Summary
+    pushLine(escPosTwoCol("Subtotal:", fmtEscPosMoney(order.subtotal), cols));
+    if (Number(order.discountAmount) > 0) {
+      pushLine(escPosTwoCol("Discount:", "-" + fmtEscPosMoney(order.discountAmount), cols));
+    }
+    if (Number(order.vatAmount) > 0 || state.shop.vatEnabled) {
+      pushLine(escPosTwoCol("VAT:", fmtEscPosMoney(order.vatAmount), cols));
+    }
+
+    pushRaw([0x1B, 0x45, 0x01]); // Bold ON
+    pushRaw([0x1D, 0x21, 0x01]); // Double height
+    pushLine(escPosTwoCol("TOTAL:", "PHP " + Number(order.totalAmount || 0).toFixed(2), cols));
+    pushRaw([0x1D, 0x21, 0x00]);
+    pushRaw([0x1B, 0x45, 0x00]);
+
+    pushLine(escPosTwoCol("Paid:", fmtEscPosMoney(order.amountPaid), cols));
+    pushRaw([0x1B, 0x45, 0x01]);
+    pushLine(escPosTwoCol("Balance Due:", fmtEscPosMoney(order.balanceDue), cols));
+    pushRaw([0x1B, 0x45, 0x00]);
+    pushLine(escPosTwoCol("Status:", String(order.paymentStatus || "unpaid").toUpperCase(), cols));
+
+    if (order.notes && String(order.notes).trim()) {
+      pushLine(divider);
+      wrapEscPosLines("Notes: " + order.notes, cols).forEach(ln => pushLine(ln));
+    }
+
+    // 6. Centered Scannable QR Code (GS v 0 Universal Raster Bitmap)
+    pushRaw([0x1B, 0x61, 0x01]); // Center
+    if (state.shop.btPrintQrOnReceipt !== false) {
+      try {
+        const trackUrl = getOrderTrackingUrl(order);
+        bytes.push(0x0A);
+        pushRaw(buildEscPosQrRasterBytes(trackUrl, is80 ? 6 : 5));
+        bytes.push(0x0A);
+        pushRaw([0x1B, 0x45, 0x01]);
+        pushLine("SCAN FOR LIVE ORDER STATUS");
+        pushRaw([0x1B, 0x45, 0x00]);
+      } catch (e) {}
+    }
+
+    bytes.push(0x0A);
+    wrapEscPosLines("Thank you for choosing " + shopName + "!", cols).forEach(ln => pushLine(ln));
+    pushLine("\n\n\n");
+
+    // 7. Auto-Cut on 80mm cutter printers (harmlessly ignored by 58mm manual-tear printers)
+    pushRaw([0x1D, 0x56, 0x42, 0x00]);
+
+    return new Uint8Array(bytes);
+  }
+
+  function buildSampleTestOrder() {
+    const now = new Date().toISOString();
+    return {
+      id: "ord-test-printer",
+      orderNumber: (state.shop.prefix || "JB") + "-TEST",
+      invoiceNumber: "INV-TEST-0001",
+      shopName: state.shop.name || "LaundryExpress POS",
+      shopAddress: getReceiptShopAddress(null),
+      shopPhone: getReceiptShopPhone(null),
+      customerName: "Printer Test Receipt",
+      customerMobile: "",
+      items: [
+        { name: "Regular Load (Wash/Dry/Fold)", unit: "per_kg", qty: 5, rate: 35, lineTotal: 175 },
+        { name: "Comforter / Blanket", unit: "per_piece", qty: 1, rate: 150, lineTotal: 150 }
+      ],
+      subtotal: 325,
+      discountAmount: 0,
+      vatAmount: 0,
+      totalAmount: 325,
+      amountPaid: 325,
+      balanceDue: 0,
+      paymentStatus: "paid",
+      stage: "received",
+      notes: "58mm/80mm Direct Bluetooth ESC/POS Ready!",
+      orderedAt: now,
+      expectedDate: now
+    };
+  }
+
+  function hasNativeBtPrinterBridge() {
+    return !!(window.JBAndroid && typeof window.JBAndroid.printEscPosBluetoothAsync === "function");
+  }
+
+  function hasWebBluetoothSupport() {
+    return !!(typeof navigator !== "undefined" && navigator.bluetooth && typeof navigator.bluetooth.requestDevice === "function");
+  }
+
+  function queryNativeBluetoothPrinters() {
+    if (!hasNativeBtPrinterBridge() || typeof window.JBAndroid.listPairedBluetoothPrinters !== "function") {
+      return { ok: false, supported: false, bluetoothEnabled: false, permissionGranted: false, devices: [] };
+    }
+    try {
+      const raw = window.JBAndroid.listPairedBluetoothPrinters();
+      return typeof raw === "string" ? JSON.parse(raw) : (raw || { ok: false, devices: [] });
+    } catch (e) {
+      return { ok: false, devices: [] };
+    }
+  }
+
+  window.__onNativeBtStateChanged = function() {
+    if (ui.showPrinterPickerModal || ui.tab === "settings") {
+      render();
+    }
+  };
+
+  window.__onNativeBtPrintResult = function(rawPayload) {
+    try {
+      const res = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
+      ui.btPrintingOrder = false;
+      if (res && res.ok) {
+        if (res.printerName && res.address) {
+          state.shop.btPrinterName = res.printerName;
+          state.shop.btPrinterAddress = res.address;
+          persist();
+        }
+      } else if (res && res.error) {
+        toast(res.error);
+      }
+      render();
+    } catch (e) {
+      ui.btPrintingOrder = false;
+      render();
+    }
+  };
+
+  async function printViaWebBluetoothBle(escPosBytes) {
+    if (!hasWebBluetoothSupport()) {
+      toast("Web Bluetooth is supported in Chrome/Edge or the LaundryExpress Android/iOS app.");
+      return false;
+    }
+    const BLE_SERVICES = [
+      0x18F0,
+      0xFF00,
+      0xFFE0,
+      "000018f0-0000-1000-8000-00805f9b34fb",
+      "0000ff00-0000-1000-8000-00805f9b34fb",
+      "0000ffe0-0000-1000-8000-00805f9b34fb",
+      "e7810a71-73ae-499d-8c15-faa9aef0c3f2",
+      "49535343-fe7d-4ae5-8fa9-9fafd205e455"
+    ];
+    try {
+      ui.btPrintingOrder = true;
+      render();
+      let writeChar = null;
+      let dev = __webBlePrinterCache.device;
+
+      if (!dev) {
+        dev = await navigator.bluetooth.requestDevice({
+          acceptAllDevices: true,
+          optionalServices: BLE_SERVICES
+        });
+        __webBlePrinterCache.device = dev;
+        __webBlePrinterCache.characteristic = null;
+      }
+
+      if (!dev.gatt.connected) {
+        await dev.gatt.connect();
+        __webBlePrinterCache.characteristic = null;
+      }
+
+      writeChar = __webBlePrinterCache.characteristic;
+      if (!writeChar) {
+        const svcs = await dev.gatt.getPrimaryServices();
+        for (let s = 0; s < svcs.length && !writeChar; s++) {
+          const chars = await svcs[s].getCharacteristics();
+          for (let c = 0; c < chars.length; c++) {
+            if (chars[c].properties.writeWithoutResponse || chars[c].properties.write) {
+              writeChar = chars[c];
+              break;
+            }
+          }
+        }
+        if (!writeChar) {
+          throw new Error("No writable ESC/POS BLE characteristic found on this device.");
+        }
+        __webBlePrinterCache.characteristic = writeChar;
+      }
+
+      const chunkSize = 100;
+      for (let off = 0; off < escPosBytes.length; off += chunkSize) {
+        const slice = escPosBytes.slice(off, Math.min(off + chunkSize, escPosBytes.length));
+        if (writeChar.properties.writeWithoutResponse && writeChar.writeValueWithoutResponse) {
+          await writeChar.writeValueWithoutResponse(slice);
+        } else {
+          await writeChar.writeValue(slice);
+        }
+        await new Promise(r => setTimeout(r, 18));
+      }
+
+      state.shop.btPrinterName = dev.name || "BLE Thermal Printer";
+      state.shop.btPrinterAddress = "webble:" + (dev.id || "default");
+      persist();
+      ui.btPrintingOrder = false;
+      ui.showPrinterPickerModal = false;
+      render();
+      toast("Printed on " + state.shop.btPrinterName + "!");
+      return true;
+    } catch (err) {
+      ui.btPrintingOrder = false;
+      render();
+      if (err && err.name === "NotFoundError") return false;
+      __webBlePrinterCache = { device: null, characteristic: null };
+      toast("Bluetooth print error: " + (err && err.message ? err.message : "Check printer power"));
+      return false;
+    }
+  }
+
+  function printViaRawBtApp(order) {
+    const bytes = buildEscPosReceiptBytes(order || buildSampleTestOrder());
+    const b64 = uint8ToBase64(bytes);
+    window.location.href = "rawbt:base64," + b64;
+    toast("Sent ESC/POS receipt to RawBT thermal driver!");
+  }
+
+  function triggerDirectBluetoothPrint(order, forceChoosePrinter) {
+    const targetOrder = order || ui.activeReceiptOrder || buildSampleTestOrder();
+    if (forceChoosePrinter) {
+      ui.pendingOrderAfterPrinterPick = targetOrder;
+      ui.showPrinterPickerModal = true;
+      if (window.__JB_IOS_NATIVE__ && window.JBAndroid && window.JBAndroid.scanBlePrinters) {
+        window.JBAndroid.scanBlePrinters();
+      }
+      render();
+      return;
+    }
+
+    if (hasNativeBtPrinterBridge()) {
+      const savedAddr = (state.shop.btPrinterAddress || "").trim();
+      if (savedAddr && savedAddr.indexOf("webble:") !== 0) {
+        ui.btPrintingOrder = true;
+        render();
+        const bytes = buildEscPosReceiptBytes(targetOrder);
+        const reqId = "bt-" + Date.now();
+        window.JBAndroid.printEscPosBluetoothAsync(reqId, savedAddr, uint8ToBase64(bytes));
+        return;
+      }
+      ui.pendingOrderAfterPrinterPick = targetOrder;
+      ui.showPrinterPickerModal = true;
+      if (window.__JB_IOS_NATIVE__ && window.JBAndroid && window.JBAndroid.scanBlePrinters) {
+        window.JBAndroid.scanBlePrinters();
+      }
+      render();
+      return;
+    }
+
+    if (hasWebBluetoothSupport()) {
+      const bytes = buildEscPosReceiptBytes(targetOrder);
+      printViaWebBluetoothBle(bytes);
+      return;
+    }
+
+    ui.pendingOrderAfterPrinterPick = targetOrder;
+    ui.showPrinterPickerModal = true;
+    render();
+  }
+
   function escapeXml(val) {
     return String(val == null ? "" : val)
       .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
@@ -2020,6 +2462,7 @@
       (ui.activeReceiptOrder ? renderReceiptModal(ui.activeReceiptOrder) : '') +
       (ui.activePaymentOrder ? renderPaymentModal(ui.activePaymentOrder) : '') +
       (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '') +
+      (ui.showPrinterPickerModal ? renderBluetoothPrinterModal() : '') +
       (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
 
     bindAppEvents();
@@ -2721,12 +3164,191 @@
     );
   }
 
+  function renderThermalPrinterSetupCard() {
+    const savedName = (state.shop.btPrinterName || "").trim();
+    const savedAddr = (state.shop.btPrinterAddress || "").trim();
+    const hasNative = hasNativeBtPrinterBridge();
+    const hasWebBle = hasWebBluetoothSupport();
+    const qrOn = state.shop.btPrintQrOnReceipt !== false;
+    const autoOn = !!state.shop.btAutoPrintOnSave;
+    const drawerOn = !!state.shop.btOpenCashDrawer;
+
+    return (
+      '<div class="card" style="border:1.5px solid #BAE6FD">' +
+        '<div class="row-between" style="flex-wrap:wrap;gap:6px">' +
+          '<div>' +
+            '<strong style="font-size:15px">🖨️ Plug & Play Thermal Printer (58mm / 80mm Bluetooth ESC/POS)</strong>' +
+            '<div style="font-size:12px;color:var(--slate-500);margin-top:2px">Direct 1-tap printing for ₱700–₱1,500 Bluetooth printers (Goojprt PT-210, MTP-2, Xprinter, Hoin, Sunmi) + Wi-Fi / AirPrint / PDF.</div>' +
+          '</div>' +
+          '<span class="stage-badge" style="background:' + (savedAddr ? 'var(--green)' : 'var(--primary)') + '">' +
+            (savedAddr ? ('✅ ' + escapeHtml(savedName || 'PRINTER READY')) : '🔵 TAP TO SELECT PRINTER') +
+          '</span>' +
+        '</div>' +
+
+        '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:10px 12px;margin-top:10px;font-size:13px">' +
+          '<div class="row-between" style="flex-wrap:wrap;gap:8px">' +
+            '<div>' +
+              '<div style="font-size:11px;font-weight:700;color:var(--slate-500)">DEFAULT BLUETOOTH PRINTER ON THIS DEVICE</div>' +
+              '<div style="font-weight:800;margin-top:2px">' +
+                (savedAddr
+                  ? (escapeHtml(savedName || "Bluetooth Thermal Printer") + ' <span style="font-size:11px;color:var(--slate-500);font-weight:600">(' + escapeHtml(savedAddr) + ')</span>')
+                  : 'No Bluetooth printer selected yet') +
+              '</div>' +
+            '</div>' +
+            '<div class="row" style="flex-wrap:wrap">' +
+              '<button type="button" class="btn btn-primary btn-sm" id="btn-set-pick-bt-printer">' + (savedAddr ? '🔄 Change Printer' : '🔵 Select Bluetooth Printer') + '</button>' +
+              (savedAddr ? '<button type="button" class="btn btn-green btn-sm" id="btn-set-test-bt-print">🧾 Test Print</button>' : '') +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+
+        '<div style="margin-top:10px;display:grid;gap:8px;font-size:13px">' +
+          '<div class="row" style="flex-wrap:wrap">' +
+            '<div class="field" style="flex:1;min-width:160px;margin-bottom:0"><label>Thermal Paper Width</label>' +
+              '<select class="input" id="set-bt-paper-quick">' +
+                '<option value="58" ' + (Number(state.shop.paperWidth) !== 80 ? 'selected' : '') + '>58mm Thermal (32 chars — PT-210 / MTP-2)</option>' +
+                '<option value="80" ' + (Number(state.shop.paperWidth) >= 80 ? 'selected' : '') + '>80mm Counter Thermal (48 chars + Auto-Cut)</option>' +
+              '</select>' +
+            '</div>' +
+          '</div>' +
+          '<label style="display:flex;align-items:center;gap:9px;cursor:pointer">' +
+            '<input type="checkbox" id="set-bt-qr" ' + (qrOn ? 'checked' : '') + ' style="width:18px;height:18px">' +
+            '<span>Print Scannable Live Order QR Code on Bluetooth Thermal Receipts</span>' +
+          '</label>' +
+          '<label style="display:flex;align-items:center;gap:9px;cursor:pointer">' +
+            '<input type="checkbox" id="set-bt-autoprint" ' + (autoOn ? 'checked' : '') + ' style="width:18px;height:18px">' +
+            '<span>Auto-Print Bluetooth Receipt immediately when "Save & Print Receipt" is tapped</span>' +
+          '</label>' +
+          '<label style="display:flex;align-items:center;gap:9px;cursor:pointer">' +
+            '<input type="checkbox" id="set-bt-drawer" ' + (drawerOn ? 'checked' : '') + ' style="width:18px;height:18px">' +
+            '<span>Kick Open RJ11 Cash Drawer on Thermal Print (80mm Counter Printers)</span>' +
+          '</label>' +
+        '</div>' +
+
+        (!hasNative && !hasWebBle ? (
+          '<div style="margin-top:10px;font-size:12px;color:var(--slate-500);background:#F8FAFC;padding:9px 11px;border-radius:10px;border:1px solid var(--slate-200)">' +
+            '💡 On iPhone/iPad Safari, use <b>AirPrint / Wi-Fi Thermal</b> directly, or use the native iOS / Android app (or RawBT driver) for direct Bluetooth ESC/POS printers.' +
+          '</div>'
+        ) : '') +
+      '</div>'
+    );
+  }
+
+  function renderBluetoothPrinterModal() {
+    const hasNative = hasNativeBtPrinterBridge();
+    const isIosNative = !!window.__JB_IOS_NATIVE__;
+    const hasWebBle = hasWebBluetoothSupport();
+    const btState = hasNative ? queryNativeBluetoothPrinters() : { ok: false, devices: [] };
+    const devices = Array.isArray(btState.devices) ? btState.devices : [];
+    const savedAddr = (state.shop.btPrinterAddress || "").trim();
+
+    return (
+      '<div class="modal-backdrop" id="modal-bt-printer-bg" style="z-index:110">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div class="row-between" style="margin-bottom:8px">' +
+            '<strong>🔵 Connect Bluetooth Thermal Printer (' + (Number(state.shop.paperWidth) >= 80 ? '80mm' : '58mm') + ')</strong>' +
+            '<button type="button" class="btn btn-outline btn-sm" id="btn-close-bt-modal">✕</button>' +
+          '</div>' +
+
+          (hasNative && !isIosNative ? (
+            '<div>' +
+              '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">' +
+                'Turn ON your 58mm/80mm Bluetooth printer (e.g. <b>PT-210</b>, <b>MTP-2</b>, <b>Xprinter</b>). Pair it once in Phone Bluetooth Settings (PIN: <b>0000</b> or <b>1234</b>), then tap it below for instant 1-tap printing!' +
+              '</div>' +
+
+              (!btState.permissionGranted ? (
+                '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:12px;padding:11px;font-size:12px;margin-bottom:10px">' +
+                  '<div style="font-weight:800;margin-bottom:6px">Allow Nearby Devices Permission to list Paired Printers:</div>' +
+                  '<button type="button" class="btn btn-primary btn-sm" id="btn-bt-grant-perm">🔓 Allow Bluetooth Printer Access</button>' +
+                '</div>'
+              ) : (!btState.bluetoothEnabled ? (
+                '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:12px;padding:11px;font-size:12px;margin-bottom:10px">' +
+                  '<div style="font-weight:800;margin-bottom:6px">Bluetooth is currently turned OFF:</div>' +
+                  '<button type="button" class="btn btn-primary btn-sm" id="btn-bt-turn-on">🔵 Turn ON Bluetooth</button>' +
+                '</div>'
+              ) : '')) +
+
+              (btState.permissionGranted && btState.bluetoothEnabled ? (
+                devices.length === 0 ? (
+                  '<div style="background:var(--slate-50);border:1px dashed var(--slate-300);border-radius:12px;padding:14px;text-align:center;font-size:13px;color:var(--slate-500);margin-bottom:10px">' +
+                    'No paired Bluetooth printers found yet.<br>Tap <b>➕ Pair New Printer in Phone Bluetooth</b> below (PIN is usually <b>0000</b> or <b>1234</b>), then tap <b>🔄 Refresh</b>.' +
+                  '</div>'
+                ) : (
+                  '<div style="max-height:240px;overflow-y:auto;margin-bottom:10px">' +
+                    devices.map(d => {
+                      const isSel = savedAddr && savedAddr.toUpperCase() === String(d.address || "").toUpperCase();
+                      return (
+                        '<button type="button" data-select-bt-printer="' + escapeHtml(d.address) + '" data-select-bt-name="' + escapeHtml(d.name) + '" ' +
+                          'style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px;margin-bottom:7px;border-radius:12px;cursor:pointer;text-align:left;background:' + (isSel ? '#F0FDF4' : '#fff') + ';border:1.5px solid ' + (isSel ? '#16A34A' : (d.isPrinterLikely ? '#38BDF8' : 'var(--slate-200)')) + '">' +
+                          '<div>' +
+                            '<div style="font-weight:800;font-size:14px;color:var(--slate-900)">' + (d.isPrinterLikely ? '🖨️ ' : '🔵 ') + escapeHtml(d.name) + '</div>' +
+                            '<div style="font-size:11px;color:var(--slate-500)">' + escapeHtml(d.address) + (d.isPrinterLikely ? ' · ESC/POS Thermal Printer' : '') + '</div>' +
+                          '</div>' +
+                          '<span style="font-size:12px;font-weight:800;color:' + (isSel ? 'var(--green)' : 'var(--primary)') + '">' +
+                            (ui.pendingOrderAfterPrinterPick ? 'Print Now ➔' : (isSel ? '✓ Selected' : 'Select')) +
+                          '</span>' +
+                        '</button>'
+                      );
+                    }).join("") +
+                  '</div>'
+                )
+              ) : '') +
+
+              '<div class="row" style="flex-wrap:wrap">' +
+                '<button type="button" class="btn btn-outline btn-sm" id="btn-bt-open-settings" style="flex:1;min-width:155px">➕ Pair New Printer in Bluetooth</button>' +
+                '<button type="button" class="btn btn-outline btn-sm" id="btn-bt-refresh-list" style="min-width:110px">🔄 Refresh</button>' +
+              '</div>' +
+            '</div>'
+          ) : '') +
+
+          (isIosNative ? (
+            '<div>' +
+              '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">Turn ON your Dual-Mode BLE 58mm/80mm thermal printer (PT-210 / MTP-2 / Xprinter) — no iOS Settings pairing needed, select it directly below:</div>' +
+              (devices.length === 0 ? (
+                '<div style="background:var(--slate-50);border:1px dashed var(--slate-300);border-radius:12px;padding:14px;text-align:center;font-size:13px;color:var(--slate-500);margin-bottom:10px">' +
+                  'Scanning for nearby BLE thermal printers... Make sure printer is powered ON and not connected to another phone.' +
+                '</div>'
+              ) : (
+                '<div style="max-height:230px;overflow-y:auto;margin-bottom:10px">' +
+                  devices.map(d => (
+                    '<button type="button" data-select-bt-printer="' + escapeHtml(d.address) + '" data-select-bt-name="' + escapeHtml(d.name) + '" ' +
+                      'style="width:100%;display:flex;align-items:center;justify-content:space-between;padding:11px 12px;margin-bottom:7px;border-radius:12px;cursor:pointer;text-align:left;background:#fff;border:1.5px solid #38BDF8">' +
+                      '<div><div style="font-weight:800;font-size:14px">🖨️ ' + escapeHtml(d.name) + '</div><div style="font-size:11px;color:var(--slate-500)">BLE ESC/POS Thermal</div></div>' +
+                      '<span style="font-size:12px;font-weight:800;color:var(--primary)">Connect & Print ➔</span>' +
+                    '</button>'
+                  )).join("") +
+                '</div>'
+              )) +
+              '<button type="button" class="btn btn-primary btn-sm" id="btn-bt-ios-rescan">🔍 Scan Again for Nearby BLE Printers</button>' +
+            '</div>'
+          ) : '') +
+
+          (!hasNative && hasWebBle ? (
+            '<div style="margin-bottom:10px">' +
+              '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">Connect directly from your browser to any BLE 58mm/80mm ESC/POS thermal printer (PT-210, MTP-2, Xprinter):</div>' +
+              '<button type="button" class="btn btn-primary" id="btn-bt-webble-scan">🔵 Pair & Print via Web Bluetooth (BLE)</button>' +
+            '</div>'
+          ) : '') +
+
+          '<div style="border-top:1px solid var(--slate-200);margin-top:12px;padding-top:10px">' +
+            '<div style="font-size:11px;font-weight:700;color:var(--slate-500);margin-bottom:6px">OTHER THERMAL & WI-FI / AIRPRINT OPTIONS</div>' +
+            '<div class="row" style="flex-wrap:wrap">' +
+              '<button type="button" class="btn btn-outline btn-sm" id="btn-bt-modal-sysprint" style="flex:1;min-width:150px">🖨️ AirPrint / Wi-Fi / PDF</button>' +
+              '<button type="button" class="btn btn-outline btn-sm" id="btn-bt-modal-rawbt" style="flex:1;min-width:140px">⚡ Print via RawBT</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
   function renderSettings() {
     const isOwner = canRole("settings_admin");
     const planSummary = (state.plans && state.plans.length > 0)
       ? state.plans.map(p => p.name + ": ₱" + Number(p.monthly_php || 0).toFixed(2) + "/mo (1 Owner + " + Number(p.max_employees || 2) + " Staff)").join(" · ")
       : "Starter: ₱699.00/mo (1 Owner + 2 Staff) · Standard: ₱1,199.00/mo (1 Owner + 5 Staff)";
     return (
+      renderThermalPrinterSetupCard() +
       (isOwner ? renderOwnerStaffManagementCard() : '') +
       '<div class="card">' +
         '<strong>Shop Configuration, Receipt Address & Thermal Printer (PhP ₱)</strong>' +
@@ -2913,7 +3535,15 @@
               '<input class="input" id="receipt-sms-mobile" type="tel" placeholder="Enter mobile (e.g. 09171234567)">' +
             '</div>'
           ) : '') +
-          '<button class="btn btn-primary" id="btn-native-print">🖨️ Print Thermal / Save PDF</button>' +
+          '<button class="btn btn-green" id="btn-bt-direct-print" style="background:#0284C7" ' + (ui.btPrintingOrder ? 'disabled' : '') + '>' +
+            (ui.btPrintingOrder
+              ? '🖨️ Sending to Bluetooth Printer...'
+              : ('🔵 Print Bluetooth Thermal (' + state.shop.paperWidth + 'mm' + (state.shop.btPrinterName ? ' · ' + escapeHtml(state.shop.btPrinterName) : '') + ')')) +
+          '</button>' +
+          '<div class="row" style="margin-top:8px">' +
+            '<button class="btn btn-outline btn-sm" id="btn-bt-choose-printer" style="flex:1">⚙️ ' + (state.shop.btPrinterName ? 'Change BT Printer' : 'Select BT Printer') + '</button>' +
+            '<button class="btn btn-primary btn-sm" id="btn-native-print" style="flex:1.2">🖨️ Wi-Fi / AirPrint / PDF</button>' +
+          '</div>' +
           '<button class="btn btn-outline" id="btn-sms-share" style="margin-top:8px">📩 Open SMS App with Receipt' + (order.customerMobile ? ' (' + escapeHtml(order.customerMobile) + ')' : '') + '</button>' +
           '<button class="btn btn-outline" id="btn-open-live-tracker" style="margin-top:8px">🔗 View Free Live Order Tracker Page</button>' +
           '<button class="btn btn-green" id="btn-wa-share" style="margin-top:8px">💬 Share Receipt & Live Link on WhatsApp</button>' +
@@ -3418,6 +4048,7 @@
         amountPaid: calc.paid,
         balanceDue: calc.balance,
         paymentStatus: calc.paymentStatus,
+        paymentMethod: ui.paymentMode === "pay_later" ? "unpaid" : ui.paymentMethod,
         stage: "received",
         notes: ui.notes.trim(),
         orderedAt: now.toISOString(),
@@ -3448,6 +4079,9 @@
       ui.activeReceiptOrder = order;
       persist();
       render();
+      if (state.shop.btAutoPrintOnSave && state.shop.btPrinterAddress) {
+        triggerDirectBluetoothPrint(order, false);
+      }
     };
 
     // Orders & Tracking Events
@@ -3812,6 +4446,146 @@
         window.print();
       }
     };
+
+    const btDirectBtn = document.getElementById("btn-bt-direct-print");
+    if (btDirectBtn) btDirectBtn.onclick = () => {
+      triggerDirectBluetoothPrint(ui.activeReceiptOrder, false);
+    };
+
+    const btChooseBtn = document.getElementById("btn-bt-choose-printer");
+    if (btChooseBtn) btChooseBtn.onclick = () => {
+      triggerDirectBluetoothPrint(ui.activeReceiptOrder, true);
+    };
+
+    // Thermal Printer Settings & Picker Modal Events
+    const setPickBtBtn = document.getElementById("btn-set-pick-bt-printer");
+    if (setPickBtBtn) setPickBtBtn.onclick = () => {
+      ui.pendingOrderAfterPrinterPick = null;
+      ui.showPrinterPickerModal = true;
+      if (window.__JB_IOS_NATIVE__ && window.JBAndroid && window.JBAndroid.scanBlePrinters) {
+        window.JBAndroid.scanBlePrinters();
+      }
+      render();
+    };
+
+    const setTestBtBtn = document.getElementById("btn-set-test-bt-print");
+    if (setTestBtBtn) setTestBtBtn.onclick = () => {
+      triggerDirectBluetoothPrint(buildSampleTestOrder(), false);
+    };
+
+    const setBtPaperQuick = document.getElementById("set-bt-paper-quick");
+    if (setBtPaperQuick) setBtPaperQuick.onchange = () => {
+      state.shop.paperWidth = Number(setBtPaperQuick.value) || 58;
+      persist();
+      render();
+      toast("Thermal paper width set to " + state.shop.paperWidth + "mm");
+    };
+
+    const setBtQr = document.getElementById("set-bt-qr");
+    if (setBtQr) setBtQr.onchange = () => {
+      state.shop.btPrintQrOnReceipt = setBtQr.checked;
+      persist();
+    };
+
+    const setBtAuto = document.getElementById("set-bt-autoprint");
+    if (setBtAuto) setBtAuto.onchange = () => {
+      state.shop.btAutoPrintOnSave = setBtAuto.checked;
+      persist();
+    };
+
+    const setBtDrawer = document.getElementById("set-bt-drawer");
+    if (setBtDrawer) setBtDrawer.onchange = () => {
+      state.shop.btOpenCashDrawer = setBtDrawer.checked;
+      persist();
+    };
+
+    const closeBtModal = document.getElementById("btn-close-bt-modal");
+    const closeBtBg = document.getElementById("modal-bt-printer-bg");
+    if (closeBtModal) closeBtModal.onclick = () => { ui.showPrinterPickerModal = false; ui.pendingOrderAfterPrinterPick = null; render(); };
+    if (closeBtBg) closeBtBg.onclick = () => { ui.showPrinterPickerModal = false; ui.pendingOrderAfterPrinterPick = null; render(); };
+
+    const btGrantPerm = document.getElementById("btn-bt-grant-perm");
+    if (btGrantPerm) btGrantPerm.onclick = () => {
+      if (window.JBAndroid && window.JBAndroid.requestBluetoothPermission) {
+        window.JBAndroid.requestBluetoothPermission();
+      }
+    };
+
+    const btTurnOn = document.getElementById("btn-bt-turn-on");
+    if (btTurnOn) btTurnOn.onclick = () => {
+      if (window.JBAndroid && window.JBAndroid.enableBluetooth) {
+        window.JBAndroid.enableBluetooth();
+      }
+    };
+
+    const btOpenSettings = document.getElementById("btn-bt-open-settings");
+    if (btOpenSettings) btOpenSettings.onclick = () => {
+      if (window.JBAndroid && window.JBAndroid.openBluetoothSettings) {
+        window.JBAndroid.openBluetoothSettings();
+      }
+    };
+
+    const btRefreshList = document.getElementById("btn-bt-refresh-list");
+    if (btRefreshList) btRefreshList.onclick = () => {
+      render();
+      toast("Refreshed paired Bluetooth printers");
+    };
+
+    const btIosRescan = document.getElementById("btn-bt-ios-rescan");
+    if (btIosRescan) btIosRescan.onclick = () => {
+      if (window.JBAndroid && window.JBAndroid.scanBlePrinters) {
+        window.JBAndroid.scanBlePrinters();
+      }
+    };
+
+    const btWebBleScan = document.getElementById("btn-bt-webble-scan");
+    if (btWebBleScan) btWebBleScan.onclick = () => {
+      const ord = ui.pendingOrderAfterPrinterPick || ui.activeReceiptOrder || buildSampleTestOrder();
+      __webBlePrinterCache = { device: null, characteristic: null };
+      printViaWebBluetoothBle(buildEscPosReceiptBytes(ord));
+    };
+
+    const btModalSysPrint = document.getElementById("btn-bt-modal-sysprint");
+    if (btModalSysPrint) btModalSysPrint.onclick = () => {
+      const ord = ui.pendingOrderAfterPrinterPick || ui.activeReceiptOrder;
+      ui.showPrinterPickerModal = false;
+      ui.pendingOrderAfterPrinterPick = null;
+      render();
+      if (window.JBAndroid && window.JBAndroid.printCurrentView) {
+        window.JBAndroid.printCurrentView(ord ? ord.orderNumber : "LaundryExpress_POS_Receipt");
+      } else {
+        window.print();
+      }
+    };
+
+    const btModalRawBt = document.getElementById("btn-bt-modal-rawbt");
+    if (btModalRawBt) btModalRawBt.onclick = () => {
+      const ord = ui.pendingOrderAfterPrinterPick || ui.activeReceiptOrder || buildSampleTestOrder();
+      ui.showPrinterPickerModal = false;
+      ui.pendingOrderAfterPrinterPick = null;
+      render();
+      printViaRawBtApp(ord);
+    };
+
+    document.querySelectorAll("[data-select-bt-printer]").forEach(btn => {
+      btn.onclick = () => {
+        const addr = btn.getAttribute("data-select-bt-printer") || "";
+        const nm = btn.getAttribute("data-select-bt-name") || "Bluetooth Printer";
+        if (!addr) return;
+        state.shop.btPrinterAddress = addr;
+        state.shop.btPrinterName = nm;
+        persist();
+        const ordToPrint = ui.pendingOrderAfterPrinterPick;
+        ui.showPrinterPickerModal = false;
+        ui.pendingOrderAfterPrinterPick = null;
+        if (ordToPrint) {
+          triggerDirectBluetoothPrint(ordToPrint, false);
+        } else {
+          render();
+          toast("Selected Bluetooth Printer: " + nm);
+        }
+      };
+    });
 
     const smsShareBtn = document.getElementById("btn-sms-share");
     if (smsShareBtn) smsShareBtn.onclick = () => {

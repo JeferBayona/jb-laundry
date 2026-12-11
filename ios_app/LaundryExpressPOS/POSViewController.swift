@@ -3,8 +3,9 @@ import UIKit
 import WebKit
 import Network
 import MessageUI
+import CoreBluetooth
 
-final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, MFMessageComposeViewControllerDelegate {
+final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, MFMessageComposeViewControllerDelegate, CBCentralManagerDelegate, CBPeripheralDelegate {
     private static let cloudOrigin = "https://jb-laundry-cloud.onrender.com"
     private static let stateKey = "jb_laundry_v1_state"
 
@@ -13,7 +14,15 @@ final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavig
     private let monitorQueue = DispatchQueue(label: "com.jbtechnologies.jblaundry.network")
     private var isNetworkOnline: Bool = true
     private var pageLoaded: Bool = false
-    private var pendingSmsReqId: String = ""
+
+    // CoreBluetooth BLE ESC/POS Thermal Printer Engine (works with Dual-Mode BLE 58mm/80mm printers like PT-210, MTP-2, Xprinter)
+    private var centralManager: CBCentralManager?
+    private var discoveredPeripherals: [String: CBPeripheral] = [:]
+    private var activePrinterPeripheral: CBPeripheral?
+    private var pendingBleReqId: String = ""
+    private var pendingBleTargetId: String = ""
+    private var pendingBleData: Data?
+    private var blePrintDispatched: Bool = false
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
         return .lightContent
@@ -106,6 +115,8 @@ final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavig
           window.__JBIOS_ONLINE__ = \(onlineStr);
           window.__JBIOS_VER_CODE__ = \(vCode);
           window.__JBIOS_VER_NAME__ = "\(vName)";
+          window.__JBIOS_BT_ON__ = true;
+          window.__JBIOS_BLE_DEVICES__ = [];
 
           function postNative(action, payload) {
             try {
@@ -144,6 +155,38 @@ final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavig
             },
             printCurrentView: function(jobName) {
               postNative("printCurrentView", { jobName: String(jobName || "LaundryExpress_POS_Receipt") });
+            },
+            isBluetoothPrintSupported: function() {
+              return true;
+            },
+            hasBluetoothPermission: function() {
+              return true;
+            },
+            requestBluetoothPermission: function() {
+              postNative("scanBlePrinters", {});
+            },
+            scanBlePrinters: function() {
+              postNative("scanBlePrinters", {});
+            },
+            listPairedBluetoothPrinters: function() {
+              return JSON.stringify({
+                ok: true,
+                supported: true,
+                isBleMode: true,
+                bluetoothEnabled: window.__JBIOS_BT_ON__ !== false,
+                permissionGranted: true,
+                devices: window.__JBIOS_BLE_DEVICES__ || []
+              });
+            },
+            openBluetoothSettings: function() {
+              postNative("scanBlePrinters", {});
+            },
+            printEscPosBluetoothAsync: function(reqId, address, base64EscPos) {
+              postNative("printEscPosBluetoothAsync", {
+                reqId: String(reqId || ""),
+                address: String(address || ""),
+                base64EscPos: String(base64EscPos || "")
+              });
             },
             openSms: function(phoneNumber, message) {
               postNative("openSms", { phone: String(phoneNumber || ""), message: String(message || "") });
@@ -255,7 +298,7 @@ final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavig
     ) {
         if let url = navigationAction.request.url {
             let scheme = (url.scheme ?? "").lowercased()
-            if ["sms", "tel", "whatsapp", "mailto"].contains(scheme) || url.host == "wa.me" {
+            if ["sms", "tel", "whatsapp", "mailto", "rawbt"].contains(scheme) || url.host == "wa.me" {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
                 decisionHandler(.cancel)
                 return
@@ -324,6 +367,15 @@ final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavig
         case "printCurrentView":
             let jobName = (dict["jobName"] as? String) ?? "LaundryExpress_POS_Receipt"
             handleAirPrint(jobName: jobName)
+
+        case "scanBlePrinters":
+            startBlePrinterScan()
+
+        case "printEscPosBluetoothAsync":
+            let reqId = (dict["reqId"] as? String) ?? ""
+            let addr = (dict["address"] as? String) ?? ""
+            let b64 = (dict["base64EscPos"] as? String) ?? ""
+            handleBleEscPosPrint(reqId: reqId, targetUuid: addr, base64EscPos: b64)
 
         case "openSms":
             let phone = (dict["phone"] as? String) ?? ""
@@ -418,6 +470,214 @@ final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavig
         controller.printInfo = printInfo
         controller.printFormatter = webView.viewPrintFormatter()
         controller.present(animated: true, completionHandler: nil)
+    }
+
+    // MARK: - CoreBluetooth BLE ESC/POS Thermal Printing
+
+    private func ensureCentralManager() {
+        if centralManager == nil {
+            centralManager = CBCentralManager(delegate: self, queue: .main)
+        }
+    }
+
+    private func isLikelyBlePrinterName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let hints = ["printer", "print", "pt-", "pt210", "mtp", "pos", "xp-", "xprinter", "rpp", "thermal", "bt-p", "mht", "hoin", "goojprt", "deli", "bixolon", "epson", "star", "58mm", "80mm", "zj-"]
+        for h in hints {
+            if lower.contains(h) { return true }
+        }
+        return false
+    }
+
+    private func pushBleDeviceListToJs() {
+        var rows: [[String: Any]] = []
+        for (uuid, p) in discoveredPeripherals {
+            let nm = (p.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if nm.isEmpty { continue }
+            rows.append([
+                "name": nm,
+                "address": uuid,
+                "isPrinterLikely": isLikelyBlePrinterName(nm)
+            ])
+        }
+        rows.sort { a, b in
+            let la = (a["isPrinterLikely"] as? Bool) ?? false
+            let lb = (b["isPrinterLikely"] as? Bool) ?? false
+            if la != lb { return la && !lb }
+            return ((a["name"] as? String) ?? "") < ((b["name"] as? String) ?? "")
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: rows),
+              let jsonStr = String(data: data, encoding: .utf8) else { return }
+        let btOn = (centralManager?.state == .poweredOn) ? "true" : "false"
+        webView?.evaluateJavaScript(
+            "window.__JBIOS_BT_ON__ = \(btOn); window.__JBIOS_BLE_DEVICES__ = \(jsonStr); window.__onNativeBtStateChanged && window.__onNativeBtStateChanged();",
+            completionHandler: nil
+        )
+    }
+
+    private func startBlePrinterScan() {
+        ensureCentralManager()
+        guard let cm = centralManager else { return }
+        if cm.state == .poweredOn {
+            showNativeToast("Scanning for nearby Bluetooth BLE thermal printers...")
+            cm.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                self?.centralManager?.stopScan()
+                self?.pushBleDeviceListToJs()
+            }
+        } else {
+            pushBleDeviceListToJs()
+        }
+    }
+
+    private func notifyJsBlePrintResult(reqId: String, ok: Bool, printerName: String, address: String, error: String) {
+        let payload: [String: Any] = [
+            "reqId": reqId,
+            "ok": ok,
+            "printerName": printerName,
+            "address": address,
+            "error": error
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonStr = String(data: data, encoding: .utf8) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("window.__onNativeBtPrintResult && window.__onNativeBtPrintResult(\(jsonStr));", completionHandler: nil)
+        }
+    }
+
+    private func handleBleEscPosPrint(reqId: String, targetUuid: String, base64EscPos: String) {
+        guard let rawData = Data(base64Encoded: base64EscPos, options: .ignoreUnknownCharacters), !rawData.isEmpty else {
+            notifyJsBlePrintResult(reqId: reqId, ok: false, printerName: "", address: targetUuid, error: "Empty ESC/POS receipt data.")
+            return
+        }
+        ensureCentralManager()
+        guard let cm = centralManager, cm.state == .poweredOn else {
+            notifyJsBlePrintResult(reqId: reqId, ok: false, printerName: "", address: targetUuid, error: "Please turn ON Bluetooth on your iPhone/iPad.")
+            return
+        }
+
+        var target = discoveredPeripherals[targetUuid]
+        if target == nil, let parsedUuid = UUID(uuidString: targetUuid) {
+            let retrieved = cm.retrievePeripherals(withIdentifiers: [parsedUuid])
+            if let first = retrieved.first {
+                discoveredPeripherals[targetUuid] = first
+                target = first
+            }
+        }
+
+        guard let peripheral = target else {
+            startBlePrinterScan()
+            notifyJsBlePrintResult(reqId: reqId, ok: false, printerName: "", address: targetUuid, error: "Scanning for Bluetooth printer — select your printer from the list.")
+            return
+        }
+
+        pendingBleReqId = reqId
+        pendingBleTargetId = targetUuid
+        pendingBleData = rawData
+        blePrintDispatched = false
+        activePrinterPeripheral = peripheral
+        peripheral.delegate = self
+        cm.stopScan()
+        cm.connect(peripheral, options: nil)
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn {
+            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                self?.centralManager?.stopScan()
+                self?.pushBleDeviceListToJs()
+            }
+        } else {
+            pushBleDeviceListToJs()
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let name = (peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return }
+        let key = peripheral.identifier.uuidString
+        discoveredPeripherals[key] = peripheral
+        pushBleDeviceListToJs()
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        peripheral.delegate = self
+        peripheral.discoverServices(nil)
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if !pendingBleReqId.isEmpty {
+            let rId = pendingBleReqId
+            pendingBleReqId = ""
+            pendingBleData = nil
+            notifyJsBlePrintResult(reqId: rId, ok: false, printerName: peripheral.name ?? "Printer", address: peripheral.identifier.uuidString, error: "Could not connect to Bluetooth printer.")
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard let services = peripheral.services else { return }
+        for svc in services {
+            peripheral.discoverCharacteristics(nil, for: svc)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard !blePrintDispatched,
+              let data = pendingBleData,
+              let chars = service.characteristics else { return }
+
+        let preferredCharUuids: Set<String> = ["2AF1", "FF02", "FFE1", "BEF8D6C9-9C21-4C9E-B632-BD58C1009F9F", "49535343-8841-43F4-A8D4-ECBE34729BB3"]
+        var chosen: CBCharacteristic?
+        for ch in chars {
+            let u = ch.uuid.uuidString.uppercased()
+            if preferredCharUuids.contains(u) && (ch.properties.contains(.writeWithoutResponse) || ch.properties.contains(.write)) {
+                chosen = ch
+                break
+            }
+        }
+        if chosen == nil {
+            for ch in chars where (ch.properties.contains(.writeWithoutResponse) || ch.properties.contains(.write)) {
+                chosen = ch
+                break
+            }
+        }
+        guard let writeChar = chosen else { return }
+
+        blePrintDispatched = true
+        let rId = pendingBleReqId
+        let pName = peripheral.name ?? "BLE Printer"
+        let pAddr = peripheral.identifier.uuidString
+        pendingBleReqId = ""
+        pendingBleData = nil
+
+        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        let maxChunk = max(20, min(140, peripheral.maximumWriteValueLength(for: writeType)))
+        var offset = 0
+        var chunks: [Data] = []
+        while offset < data.count {
+            let end = min(offset + maxChunk, data.count)
+            chunks.append(data.subdata(in: offset..<end))
+            offset = end
+        }
+
+        func sendNext(_ idx: Int) {
+            if idx >= chunks.count {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    if let cm = self?.centralManager {
+                        cm.cancelPeripheralConnection(peripheral)
+                    }
+                    self?.showNativeToast("Printed on \(pName)!")
+                    self?.notifyJsBlePrintResult(reqId: rId, ok: true, printerName: pName, address: pAddr, error: "")
+                }
+                return
+            }
+            peripheral.writeValue(chunks[idx], for: writeChar, type: writeType)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) {
+                sendNext(idx + 1)
+            }
+        }
+        sendNext(0)
     }
 
     private func handleOpenSms(phone: String, body: String) {
