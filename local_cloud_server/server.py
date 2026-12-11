@@ -148,8 +148,11 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.pathname.startsWith('/api/')) return;
 
+  const isHtmlShell = url.pathname === '/ios' || url.pathname === '/ios/' || url.pathname === '/pos';
+  const netReq = isHtmlShell ? new Request(req, { cache: 'no-store' }) : req;
+
   event.respondWith(
-    fetch(req)
+    fetch(netReq)
       .then((res) => {
         if (res && res.status === 200 && url.origin === self.location.origin) {
           const copy = res.clone();
@@ -261,7 +264,11 @@ def db_session() -> Iterator[DbSession]:
         if psycopg is None:
             raise RuntimeError("psycopg is required when DATABASE_URL is set. Run: pip install psycopg[binary]")
         pg_url = normalize_pg_url(DATABASE_URL)
-        conn = psycopg.connect(pg_url, row_factory=dict_row, connect_timeout=15)
+        try:
+            conn = psycopg.connect(pg_url, row_factory=dict_row, connect_timeout=30)
+        except Exception:
+            time.sleep(1.2)
+            conn = psycopg.connect(pg_url, row_factory=dict_row, connect_timeout=30)
         try:
             yield DbSession(conn, True)
             conn.commit()
@@ -471,6 +478,9 @@ def init_db() -> None:
     ]
 
     with db_session() as db:
+        if IS_POSTGRES:
+            # Serialize schema DDL across concurrent Gunicorn workers to prevent 'tuple concurrently updated'
+            db.execute("SELECT pg_advisory_xact_lock(78451209)")
         for stmt in statements:
             db.execute(stmt)
 
@@ -583,7 +593,18 @@ def init_db() -> None:
             except Exception:
                 pass
         existing_rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1")
-        if not existing_rel or int(rel_meta["version_code"]) > int(existing_rel["version_code"]):
+        disk_vcode = int(rel_meta["version_code"])
+        disk_vname = str(rel_meta["version_name"])
+        disk_notes = str(rel_meta["release_notes"])
+        should_sync_rel = (
+            not existing_rel
+            or disk_vcode > int(existing_rel["version_code"])
+            or (
+                disk_vcode == int(existing_rel["version_code"])
+                and (str(existing_rel.get("version_name") or "") != disk_vname or str(existing_rel.get("release_notes") or "") != disk_notes)
+            )
+        )
+        if should_sync_rel:
             db.execute(
                 """INSERT INTO app_releases (id, version_code, version_name, release_notes, force_update, updated_at)
                    VALUES (1, ?, ?, ?, ?, ?)
@@ -594,9 +615,9 @@ def init_db() -> None:
                      force_update = EXCLUDED.force_update,
                      updated_at = EXCLUDED.updated_at""",
                 (
-                    int(rel_meta["version_code"]),
-                    str(rel_meta["version_name"]),
-                    str(rel_meta["release_notes"]),
+                    disk_vcode,
+                    disk_vname,
+                    disk_notes,
                     1 if rel_meta.get("force_update") else 0,
                     utc_now_iso(),
                 ),
@@ -1616,8 +1637,15 @@ def get_current_app_release(db: DbSession) -> dict[str, Any]:
             disk_meta.update(json.loads(APP_RELEASE_JSON_PATH.read_text(encoding="utf-8")))
         except Exception:
             pass
+    disk_code = int(disk_meta["version_code"])
+    disk_name = str(disk_meta["version_name"])
+    disk_notes = str(disk_meta["release_notes"])
     rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1")
-    if not rel or int(disk_meta["version_code"]) > int(rel["version_code"]):
+    if (
+        not rel
+        or disk_code > int(rel["version_code"])
+        or (disk_code == int(rel["version_code"]) and str(rel.get("version_name") or "") != disk_name)
+    ):
         db.execute(
             """INSERT INTO app_releases (id, version_code, version_name, release_notes, force_update, updated_at)
                VALUES (1, ?, ?, ?, ?, ?)
@@ -1628,20 +1656,25 @@ def get_current_app_release(db: DbSession) -> dict[str, Any]:
                  force_update = EXCLUDED.force_update,
                  updated_at = EXCLUDED.updated_at""",
             (
-                int(disk_meta["version_code"]),
-                str(disk_meta["version_name"]),
-                str(disk_meta["release_notes"]),
+                disk_code,
+                disk_name,
+                disk_notes,
                 1 if disk_meta.get("force_update") else 0,
                 utc_now_iso(),
             ),
         )
         rel = db.fetchone("SELECT * FROM app_releases WHERE id = 1")
-    return rel or {
-        "version_code": int(disk_meta["version_code"]),
-        "version_name": str(disk_meta["version_name"]),
-        "release_notes": str(disk_meta["release_notes"]),
+    out = dict(rel) if rel else {
+        "version_code": disk_code,
+        "version_name": disk_name,
+        "release_notes": disk_notes,
         "force_update": 1 if disk_meta.get("force_update") else 0,
+        "updated_at": utc_now_iso(),
     }
+    out["bundled_version_code"] = disk_code
+    out["bundled_version_name"] = disk_name
+    out["bundled_release_notes"] = disk_notes
+    return out
 
 
 def json_resp(status: int, payload: dict[str, Any]) -> tuple[int, list[tuple[str, str]], bytes]:
@@ -1683,6 +1716,9 @@ def handle_http_request(
 ) -> tuple[int, list[tuple[str, str]], bytes]:
     if method == "OPTIONS":
         return json_resp(200, {"ok": True})
+
+    if path not in ("/up", "/api/v1/health"):
+        ensure_db_ready()
 
     body: dict[str, Any] = {}
     if body_bytes:
@@ -1867,6 +1903,7 @@ def handle_http_request(
             "version_name": rel["version_name"],
             "release_notes": rel["release_notes"],
             "force_update": bool(rel["force_update"]),
+            "updated_at": str(rel.get("updated_at") or ""),
             "download_path": f"/download-apk?v={vcode}",
         })
 
@@ -2431,6 +2468,7 @@ def handle_http_request(
                 "version_name": rel["version_name"],
                 "release_notes": rel["release_notes"],
                 "force_update": bool(rel["force_update"]),
+                "updated_at": str(rel.get("updated_at") or ""),
                 "download_path": f"/download-apk?v={vcode}",
             },
             "plans": plans,
@@ -2881,10 +2919,22 @@ def handle_http_request(
             })
 
         if method == "POST" and path == "/api/v1/admin/app-release":
-            vcode = max(1, int(body.get("version_code", 2)))
-            vname = (body.get("version_name") or f"1.0.{vcode}").strip()
-            notes = (body.get("release_notes") or "New improvements available.").strip()
-            force = 1 if body.get("force_update") else 0
+            disk_meta = {"version_code": 2, "version_name": "1.0.2", "release_notes": "New improvements available.", "force_update": False}
+            if APP_RELEASE_JSON_PATH.exists():
+                try:
+                    disk_meta.update(json.loads(APP_RELEASE_JSON_PATH.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
+            if body.get("sync_bundled"):
+                vcode = max(1, int(disk_meta.get("version_code") or 2))
+                vname = str(disk_meta.get("version_name") or f"1.0.{vcode}").strip()
+                notes = str(disk_meta.get("release_notes") or "New improvements available.").strip()
+                force = 1 if body.get("force_update", disk_meta.get("force_update")) else 0
+            else:
+                vcode = max(1, int(body.get("version_code", disk_meta.get("version_code", 2))))
+                vname = (body.get("version_name") or f"1.0.{vcode}").strip()
+                notes = (body.get("release_notes") or str(disk_meta.get("release_notes") or "New improvements available.")).strip()
+                force = 1 if body.get("force_update") else 0
             now = utc_now_iso()
             with db_session() as db:
                 db.execute(
@@ -2900,9 +2950,10 @@ def handle_http_request(
                 )
                 db.execute(
                     "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (NULL, 'platform_admin', 'admin.app_release_broadcast', ?, ?)",
-                    (f"v{vname} (build {vcode}) force={bool(force)}", now),
+                    (f"v{vname} (build {vcode}) force={bool(force)} at={now}", now),
                 )
-            return json_resp(200, {"ok": True})
+                updated_rel = get_current_app_release(db)
+            return json_resp(200, {"ok": True, "app_release": updated_rel})
 
         if method == "POST" and path == "/api/v1/admin/update-plan":
             code = (body.get("code") or "").strip().lower()
@@ -3347,19 +3398,37 @@ async function fetchOverview(forceRender) {
   } catch (e) {}
 }
 
-async function saveAppRelease() {
-  const payload = {
-    version_code: Number(document.getElementById('ota-code').value) || 2,
-    version_name: document.getElementById('ota-name').value,
-    release_notes: document.getElementById('ota-notes').value,
-    force_update: document.getElementById('ota-force').checked
-  };
-  const res = await fetch('/api/v1/admin/app-release', {
-    method: 'POST', headers: authHeaders(), body: JSON.stringify(payload)
-  });
-  if (res.ok) {
-    alert('App Update Broadcast saved (v' + payload.version_name + ', Build #' + payload.version_code + '). Shop owners with older builds will see the Update Prompt as soon as they connect online!');
-    fetchOverview(true);
+async function saveAppRelease(syncBundledOnly) {
+  let payload;
+  if (syncBundledOnly) {
+    payload = { sync_bundled: true, force_update: !!(document.getElementById('ota-force') && document.getElementById('ota-force').checked) };
+  } else {
+    payload = {
+      version_code: Number(document.getElementById('ota-code').value) || 2,
+      version_name: document.getElementById('ota-name').value,
+      release_notes: document.getElementById('ota-notes').value,
+      force_update: document.getElementById('ota-force').checked
+    };
+  }
+  try {
+    const res = await fetch('/api/v1/admin/app-release', {
+      method: 'POST', headers: authHeaders(), body: JSON.stringify(payload)
+    });
+    if (res.status === 401) {
+      alert('Your Admin session expired after a cloud server restart. Please sign in again to broadcast the update.');
+      adminLogout();
+      return;
+    }
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      const rel = data.app_release || payload;
+      alert('🚀 App Update Broadcast SENT (v' + rel.version_name + ', Build #' + rel.version_code + ')! All connected shop phones with older builds will pop up the Update Prompt within 5–12 seconds.');
+      fetchOverview(true);
+    } else {
+      alert('Could not broadcast update: ' + (data.message || ('HTTP ' + res.status)));
+    }
+  } catch (err) {
+    alert('Network error while broadcasting update — please try again.');
   }
 }
 
@@ -3594,6 +3663,17 @@ function renderRoot() {
           <div class="card"><div class="kpi-lbl">Cloud-Synced Orders</div><div class="kpi-num" style="color:#0284C7">${totalOrders}</div></div>
           <div class="card"><div class="kpi-lbl">WhatsApp / SMS Logs</div><div class="kpi-num" style="color:#7C3AED">${d.notifications.length}</div></div>
         </div>
+        <div class="card" style="border:1.5px solid #BAE6FD;background:#F0F9FF;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+          <div>
+            <div style="font-size:11px;font-weight:800;color:#0369A1;letter-spacing:0.6px">🚀 LIVE OTA APP UPDATE BROADCASTER</div>
+            <div style="font-size:14px;font-weight:800;margin-top:2px">Broadcasting: <span style="color:#0284C7">v${(d.app_release && d.app_release.version_name) || '1.0.2'} (Build #${(d.app_release && d.app_release.version_code) || 2})</span> · Bundled APK: <b>v${(d.app_release && d.app_release.bundled_version_name) || (d.app_release && d.app_release.version_name) || 'latest'} (#${(d.app_release && d.app_release.bundled_version_code) || (d.app_release && d.app_release.version_code) || 2})</b></div>
+            <div style="font-size:12px;color:#475569;margin-top:2px">Last Broadcast: ${(d.app_release && d.app_release.updated_at) || 'Auto'} · Re-pushing pops up the Update Prompt even on phones that tapped "Remind Me Later".</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-primary" onclick="saveAppRelease(true)">📢 Re-Broadcast Latest APK Update Now</button>
+            <button class="btn" style="background:#fff" onclick="setTab('shops')">⚙️ Edit Notes / Force Update</button>
+          </div>
+        </div>
         <div class="card">
           <h3 style="margin-top:0">Subscription Revenue (PhP ₱)</h3>
           <table>
@@ -3710,7 +3790,10 @@ function renderRoot() {
               <input id="ota-force" type="checkbox" ${d.app_release && d.app_release.force_update ? 'checked' : ''}>
               Mandatory Update (Hide "Remind Me Later" button on shop phones)
             </label>
-            <button class="btn btn-primary" onclick="saveAppRelease()">📢 Save & Broadcast Update Prompt</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn" onclick="saveAppRelease(true)">🔄 Sync & Broadcast Bundled APK (v${(d.app_release && d.app_release.bundled_version_name) || 'latest'})</button>
+              <button class="btn btn-primary" onclick="saveAppRelease(false)">📢 Save & Broadcast Update Prompt</button>
+            </div>
           </div>
         </div>
       `;
@@ -3972,8 +4055,26 @@ def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
     return [resp_body]
 
 
-# Auto-initialize schema when Gunicorn imports this module on Render
-init_db()
+_DB_INITIALIZED = False
+_DB_INIT_LOCK = threading.Lock()
+
+
+def ensure_db_ready() -> None:
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED:
+        return
+    with _DB_INIT_LOCK:
+        if _DB_INITIALIZED:
+            return
+        init_db()
+        _DB_INITIALIZED = True
+
+
+# Auto-initialize schema when Gunicorn imports this module on Render (never crash worker boot on transient cold-start)
+try:
+    ensure_db_ready()
+except Exception as _boot_err:
+    print(f"[WARN] Deferred init_db() at startup ({_boot_err}); will retry on first request.", flush=True)
 
 
 class LocalHttpHandler(BaseHTTPRequestHandler):

@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 20 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.20" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 21 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.21" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -531,8 +531,10 @@
     btPrintingOrder: false,
     pendingOrderAfterPrinterPick: null,
     switchingStore: false,
+    availableAppUpdate: null,
     pendingAppUpdate: null,
     dismissedUpdateCode: 0,
+    dismissedBroadcastKey: "",
     dismissedIosInstallBanner: false
   };
 
@@ -1057,22 +1059,45 @@
     const remoteCode = Number(rel.version_code) || 0;
     const installedCode = getInstalledVersionCode();
     if (remoteCode > installedCode) {
-      if (manualCheck || rel.force_update || ui.dismissedUpdateCode < remoteCode) {
-        const prevCode = ui.pendingAppUpdate ? ui.pendingAppUpdate.version_code : 0;
-        const dlPath = rel.download_path || ("/download-apk?v=" + remoteCode);
-        ui.pendingAppUpdate = {
-          version_code: remoteCode,
-          version_name: rel.version_name || ("1.0." + remoteCode),
-          release_notes: rel.release_notes || "New features and improvements are ready to install.",
-          force_update: !!rel.force_update,
-          download_url: getServerOrigin() + dlPath
-        };
-        if (prevCode !== remoteCode || manualCheck) {
+      const updatedAt = String(rel.updated_at || "");
+      const bKey = remoteCode + ":" + updatedAt;
+      const dlPath = rel.download_path || ("/download-apk?v=" + remoteCode);
+      const updObj = {
+        version_code: remoteCode,
+        version_name: rel.version_name || ("1.0." + remoteCode),
+        release_notes: rel.release_notes || "New features and improvements are ready to install.",
+        force_update: !!rel.force_update,
+        updated_at: updatedAt,
+        broadcast_key: bKey,
+        download_url: dlPath.indexOf("http") === 0 ? dlPath : (getServerOrigin() + dlPath)
+      };
+      const prevAvailKey = ui.availableAppUpdate ? ui.availableAppUpdate.broadcast_key : "";
+      ui.availableAppUpdate = updObj;
+
+      const hasNativeAndroidDialog = !!(window.JBAndroid && window.JBAndroid.checkForUpdateNow && !window.__JB_IOS_NATIVE__);
+      if (manualCheck || rel.force_update || ui.dismissedBroadcastKey !== bKey) {
+        if (!hasNativeAndroidDialog || manualCheck) {
+          const prevPendingKey = ui.pendingAppUpdate ? ui.pendingAppUpdate.broadcast_key : "";
+          ui.pendingAppUpdate = updObj;
+          if (prevPendingKey !== bKey || manualCheck) {
+            return true;
+          }
+        } else if (prevAvailKey !== bKey) {
+          // Trigger native Android dialog immediately when /sync/pull detects a newly broadcast update!
+          try { window.JBAndroid.checkForUpdateNow(); } catch (e) {}
           return true;
         }
       }
-    } else if (manualCheck) {
-      toast("You are on the latest version (v" + getInstalledVersionName() + " · Build #" + installedCode + ")!");
+      if (prevAvailKey !== bKey) return true;
+    } else {
+      if (ui.availableAppUpdate || ui.pendingAppUpdate) {
+        ui.availableAppUpdate = null;
+        ui.pendingAppUpdate = null;
+        return true;
+      }
+      if (manualCheck) {
+        toast("You are on the latest version (v" + getInstalledVersionName() + " · Build #" + installedCode + ")!");
+      }
     }
     return false;
   }
@@ -1101,11 +1126,8 @@
   };
 
   async function checkForAppUpdate(manualCheck) {
-    // On Android APK, MainActivity runs native periodic + network-callback OTA checks & native in-app installer
-    if (window.JBAndroid && window.JBAndroid.checkForUpdateNow) {
-      if (manualCheck) {
-        window.JBAndroid.checkForUpdateNow();
-      }
+    if (manualCheck && window.JBAndroid && window.JBAndroid.checkForUpdateNow && !window.__JB_IOS_NATIVE__) {
+      window.JBAndroid.checkForUpdateNow();
       return;
     }
     if (!isOnlineNow()) {
@@ -1555,7 +1577,7 @@
           }
         }
 
-        if (pull.app_release && !(window.JBAndroid && window.JBAndroid.checkForUpdateNow) && evaluateRemoteRelease(pull.app_release, false)) {
+        if (pull.app_release && evaluateRemoteRelease(pull.app_release, false)) {
           changed = true;
         }
 
@@ -2631,13 +2653,24 @@
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  function renderTopUpdateBanner() {
+    const upd = ui.availableAppUpdate;
+    if (!upd || upd.version_code <= getInstalledVersionCode()) return "";
+    return (
+      '<div style="background:linear-gradient(90deg,#15803D,#16A34A);color:#fff;padding:9px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px;box-shadow:0 3px 10px rgba(22,163,74,0.22)">' +
+        '<div><b>🚀 New Update Available: v' + escapeHtml(upd.version_name) + '</b> <span style="opacity:0.92;font-size:12px">(You have v' + escapeHtml(getInstalledVersionName()) + ')</span></div>' +
+        '<button type="button" id="btn-top-banner-update" style="background:#fff;color:#15803D;border:none;border-radius:999px;padding:6px 14px;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap">⬇ Update Now</button>' +
+      '</div>'
+    );
+  }
+
   function render() {
     document.documentElement.lang = "en";
     document.documentElement.dir = "ltr";
     const root = document.getElementById("app");
 
     if (!state.currentUser) {
-      root.innerHTML = renderIosInstallBanner() + renderAuthScreen() + (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
+      root.innerHTML = renderTopUpdateBanner() + renderIosInstallBanner() + renderAuthScreen() + (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
       bindAuthEvents();
       bindIosBannerEvents();
       bindUpdateModalEvents();
@@ -2685,6 +2718,7 @@
         '</div>' +
       '</div>' +
       (isReadOnly() ? '<div class="readonly-banner">🔒 ' + escapeHtml(t("readOnlyMsg")) + '</div>' : '') +
+      renderTopUpdateBanner() +
       renderIosInstallBanner() +
       '<div class="container">' + bodyHtml + '</div>' +
       renderBottomNav() +
@@ -4219,9 +4253,21 @@
         window.location.href = (window.location.pathname || "/ios") + "?v=" + upd.version_code;
       }
     };
+    const topBannerUpd = document.getElementById("btn-top-banner-update");
+    if (topBannerUpd) topBannerUpd.onclick = () => {
+      if (ui.availableAppUpdate) {
+        ui.pendingAppUpdate = ui.availableAppUpdate;
+        render();
+      } else {
+        checkForAppUpdate(true);
+      }
+    };
     const laterBtn = document.getElementById("btn-dismiss-ota-update");
     if (laterBtn) laterBtn.onclick = () => {
-      if (ui.pendingAppUpdate) ui.dismissedUpdateCode = ui.pendingAppUpdate.version_code;
+      if (ui.pendingAppUpdate) {
+        ui.dismissedUpdateCode = ui.pendingAppUpdate.version_code;
+        ui.dismissedBroadcastKey = ui.pendingAppUpdate.broadcast_key || String(ui.pendingAppUpdate.version_code);
+      }
       ui.pendingAppUpdate = null;
       render();
     };

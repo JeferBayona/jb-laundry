@@ -85,8 +85,8 @@ public class MainActivity extends Activity {
     private volatile String pendingBtReqId = null;
     private volatile String pendingBtMac = null;
     private volatile String pendingBtBase64 = null;
-    private volatile int dismissedNativeUpdateCode = 0;
-    private volatile int activeDialogUpdateCode = 0;
+    private volatile String dismissedNativeBroadcastKey = "";
+    private volatile String activeDialogBroadcastKey = "";
     private AlertDialog activeUpdateDialog = null;
     private volatile String pendingInstallApkUrl = null;
     private volatile String pendingInstallVersionName = null;
@@ -97,7 +97,7 @@ public class MainActivity extends Activity {
             if (activityVisible) {
                 triggerNativeOtaCheck(false);
                 notifyJsNetworkOnline();
-                mainHandler.postDelayed(this, 15000);
+                mainHandler.postDelayed(this, 10000);
             }
         }
     };
@@ -668,15 +668,13 @@ public class MainActivity extends Activity {
 
     private void triggerNativeOtaCheck(final boolean manualCheck) {
         if (otaCheckInFlight && !manualCheck) return;
-        if (!checkNetworkOnline()) {
-            if (manualCheck) {
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        Toast.makeText(MainActivity.this, "Connect to Wi-Fi or Mobile Data to check for updates.", Toast.LENGTH_SHORT).show();
-                    }
-                });
-            }
+        if (manualCheck && !checkNetworkOnline()) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(MainActivity.this, "Connect to Wi-Fi or Mobile Data to check for updates.", Toast.LENGTH_SHORT).show();
+                }
+            });
             return;
         }
         otaCheckInFlight = true;
@@ -704,19 +702,30 @@ public class MainActivity extends Activity {
                     conn.setRequestProperty("Cache-Control", "no-cache");
                     int code = conn.getResponseCode();
                     if (code >= 200 && code < 300) {
-                        String body = readStream(conn.getInputStream());
+                        final String body = readStream(conn.getInputStream());
                         JSONObject rel = new JSONObject(body);
                         final int remoteCode = rel.optInt("version_code", 0);
                         final String remoteName = rel.optString("version_name", "1.0." + remoteCode);
                         final String notes = rel.optString("release_notes", "New features and improvements are ready to install.");
                         final boolean force = rel.optBoolean("force_update", false);
+                        final String updatedAt = rel.optString("updated_at", "");
+                        final String broadcastKey = remoteCode + ":" + updatedAt;
                         final String dlPath = rel.optString("download_path", "/download-apk?v=" + remoteCode);
                         final String fullApkUrl = dlPath.startsWith("http") ? dlPath : (CLOUD_ORIGIN + dlPath);
                         final int installedCode = getInstalledVersionCodeInternal();
 
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (webView != null && pageLoaded) {
+                                    webView.evaluateJavascript("window.__onNativeUpdateJson && window.__onNativeUpdateJson(" + JSONObject.quote(body) + ")", null);
+                                }
+                            }
+                        });
+
                         if (remoteCode > installedCode) {
-                            if (manualCheck || force || dismissedNativeUpdateCode < remoteCode) {
-                                showNativeUpdateDialog(remoteCode, remoteName, notes, force, fullApkUrl);
+                            if (manualCheck || force || !broadcastKey.equals(dismissedNativeBroadcastKey)) {
+                                showNativeUpdateDialog(remoteCode, remoteName, notes, force, fullApkUrl, broadcastKey);
                             }
                         } else if (manualCheck) {
                             runOnUiThread(new Runnable() {
@@ -756,19 +765,19 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void showNativeUpdateDialog(final int remoteCode, final String remoteName, final String notes, final boolean forceUpdate, final String apkUrl) {
+    private void showNativeUpdateDialog(final int remoteCode, final String remoteName, final String notes, final boolean forceUpdate, final String apkUrl, final String broadcastKey) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 if (isFinishing() || apkDownloadInFlight) return;
-                if (activeUpdateDialog != null && activeUpdateDialog.isShowing() && activeDialogUpdateCode == remoteCode) {
+                if (activeUpdateDialog != null && activeUpdateDialog.isShowing() && broadcastKey.equals(activeDialogBroadcastKey)) {
                     return;
                 }
                 if (activeUpdateDialog != null && activeUpdateDialog.isShowing()) {
                     try { activeUpdateDialog.dismiss(); } catch (Exception ignored) {}
                 }
 
-                activeDialogUpdateCode = remoteCode;
+                activeDialogBroadcastKey = broadcastKey;
                 AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this);
                 builder.setTitle("New Update Available (v" + remoteName + ")");
                 builder.setMessage(
@@ -787,7 +796,7 @@ public class MainActivity extends Activity {
                     builder.setNegativeButton("Remind Me Later", new DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(DialogInterface dialog, int which) {
-                            dismissedNativeUpdateCode = remoteCode;
+                            dismissedNativeBroadcastKey = broadcastKey;
                             dialog.dismiss();
                         }
                     });

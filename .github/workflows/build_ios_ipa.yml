@@ -1,14 +1,6 @@
 name: Build Dedicated iOS Application (.ipa)
 
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - 'ios_app/**'
-      - 'android_apk_build/assets/jblaundry.html'
-      - 'local_cloud_server/server.py'
-      - 'app_release.json'
-      - '.github/workflows/build_ios_ipa.yml'
   workflow_dispatch:
 
 jobs:

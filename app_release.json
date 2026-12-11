@@ -1,6 +1,6 @@
 {
-    "version_code":  20,
-    "version_name":  "1.0.20",
-    "release_notes":  "Added Editable Kg-Range Laundry Load Services (Wash by Staff P170/P225, Self Service P135/P180, Soap \u0026 FabCon P240/P295 for 9kg Min \u0026 10-13kg), GCash/Maya payment options, Date-Range Report \u0026 Excel filters, Cashier Shift Accountability, and 5,000-order sync.",
+    "version_code":  21,
+    "version_name":  "1.0.21",
+    "release_notes":  "Fixed Cloud OTA Update Broadcaster \u0026 Render multi-worker startup, added persistent Update Available banner, 1-click Admin Re-Broadcast, Editable Kg-Range Laundry Load Services, GCash/Maya, Date-Range Reports, and Cashier Shift Accountability.",
     "force_update":  false
 }
