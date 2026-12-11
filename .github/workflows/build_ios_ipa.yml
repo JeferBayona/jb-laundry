@@ -1,0 +1,61 @@
+name: Build Dedicated iOS Application (.ipa)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'ios_app/**'
+      - 'android_apk_build/assets/jblaundry.html'
+      - 'local_cloud_server/server.py'
+      - 'app_release.json'
+      - '.github/workflows/build_ios_ipa.yml'
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    name: Build LaundryExpressPOS iOS (.ipa)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync latest POS HTML bundle, version & AppIcon PNGs
+        run: python3 ios_app/sync_ios_assets.py
+
+      - name: Generate Xcode project via XcodeGen
+        working-directory: ios_app
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+
+      - name: Compile Release iOS .app (iPhone & iPad)
+        run: |
+          xcodebuild \
+            -project ios_app/LaundryExpressPOS.xcodeproj \
+            -scheme LaundryExpressPOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios_app/build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            clean build
+
+      - name: Package LaundryExpressPOS-iOS.ipa
+        run: |
+          APP_PATH="ios_app/build/Build/Products/Release-iphoneos/LaundryExpressPOS.app"
+          test -d "$APP_PATH"
+          rm -rf ios_app/build/ipa_stage
+          mkdir -p ios_app/build/ipa_stage/Payload
+          cp -R "$APP_PATH" ios_app/build/ipa_stage/Payload/
+          cd ios_app/build/ipa_stage
+          zip -qry ../LaundryExpressPOS-iOS.ipa Payload
+          ls -lh ../LaundryExpressPOS-iOS.ipa
+
+      - name: Upload LaundryExpressPOS-iOS.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaundryExpressPOS-iOS-IPA
+          path: ios_app/build/LaundryExpressPOS-iOS.ipa
+          retention-days: 90

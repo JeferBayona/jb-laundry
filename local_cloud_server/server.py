@@ -25,10 +25,12 @@ import json
 import os
 import secrets
 import sqlite3
+import struct
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,7 +49,120 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 LOCAL_SQLITE_PATH = Path(__file__).resolve().parent / "jb_cloud.sqlite"
 APK_ASSET_HTML = ROOT_DIR / "android_apk_build" / "assets" / "jblaundry.html"
 FINAL_APK_PATH = ROOT_DIR / "dist" / "JBLaundry.apk"
+FINAL_IPA_PATH = ROOT_DIR / "dist" / "LaundryExpressPOS.ipa"
 APP_RELEASE_JSON_PATH = ROOT_DIR / "app_release.json"
+
+_ICON_PNG_CACHE: dict[int, bytes] = {}
+
+
+def generate_app_icon_png(size: int = 180) -> bytes:
+    """Generate a crisp 24-bit opaque RGB PNG icon (Apple iOS Home Screen & App Store compliant)."""
+    dim = max(32, min(1024, int(size)))
+    if dim in _ICON_PNG_CACHE:
+        return _ICON_PNG_CACHE[dim]
+
+    rows = bytearray()
+    inv = 1.0 / float(dim)
+    for y in range(dim):
+        rows.append(0)  # PNG filter type 0
+        ny = (y + 0.5) * inv
+        bg_r = int(3 + (2 - 3) * ny)
+        bg_g = int(105 + (132 - 105) * ny)
+        bg_b = int(161 + (199 - 161) * ny)
+
+        for x in range(dim):
+            nx = (x + 0.5) * inv
+            r, g, b = bg_r, bg_g, bg_b
+
+            # White washing-machine body with rounded corners
+            in_box = False
+            bx0, bx1, by0, by1, rad = 0.20, 0.80, 0.15, 0.85, 0.08
+            if bx0 <= nx <= bx1 and by0 <= ny <= by1:
+                cx_clamped = min(max(nx, bx0 + rad), bx1 - rad)
+                cy_clamped = min(max(ny, by0 + rad), by1 - rad)
+                if (nx - cx_clamped) ** 2 + (ny - cy_clamped) ** 2 <= rad * rad:
+                    in_box = True
+
+            if in_box:
+                r, g, b = 255, 255, 255
+                # Top washer control panel divider
+                if 0.275 <= ny <= 0.292 and 0.24 <= nx <= 0.76:
+                    r, g, b = 226, 232, 240
+                # Status LED dot (green) & dial (sky blue)
+                elif (nx - 0.68) ** 2 + (ny - 0.22) ** 2 <= 0.026 ** 2:
+                    r, g, b = 22, 163, 74
+                elif (nx - 0.58) ** 2 + (ny - 0.22) ** 2 <= 0.022 ** 2:
+                    r, g, b = 2, 132, 199
+                elif 0.26 <= nx <= 0.42 and 0.205 <= ny <= 0.235:
+                    r, g, b = 148, 163, 184
+                else:
+                    # Circular drum outer ring & inner water wave
+                    dx = nx - 0.50
+                    dy = ny - 0.56
+                    d2 = dx * dx + dy * dy
+                    if d2 <= 0.215 ** 2:
+                        if d2 >= 0.172 ** 2:
+                            r, g, b = 3, 105, 161
+                        else:
+                            # Inner drum: sky water wave below sinusoidal curve
+                            wave_y = 0.565 + 0.032 * (1.0 if dx >= 0 else -1.0) * (1.0 - abs(abs(dx) / 0.17 - 0.5) * 2.0)
+                            if ny >= wave_y:
+                                r, g, b = 14, 165, 233
+                            else:
+                                r, g, b = 224, 242, 254
+
+            rows.extend((r, g, b))
+
+    def png_chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack("!I", len(payload)) + tag + payload + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", dim, dim, 8, 2, 0, 0, 0)  # 8-bit RGB (opaque)
+    idat = zlib.compress(bytes(rows), level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b"")
+    _ICON_PNG_CACHE[dim] = png_bytes
+    return png_bytes
+
+
+IOS_SERVICE_WORKER_JS = """const CACHE_NAME = 'laundryexpress-ios-v1';
+const APP_SHELL = ['/ios', '/pos', '/manifest.webmanifest', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png'];
+
+self.addEventListener('install', (event) => {
+  self.skipWaiting();
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.pathname.startsWith('/api/')) return;
+
+  event.respondWith(
+    fetch(req)
+      .then((res) => {
+        if (res && res.status === 200 && url.origin === self.location.origin) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+        }
+        return res;
+      })
+      .catch(() =>
+        caches.match(req).then((cached) => cached || caches.match('/ios') || caches.match('/pos'))
+      )
+  );
+});
+"""
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 IS_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
@@ -1307,10 +1422,79 @@ def handle_http_request(
     if method == "GET" and path in ("/", "/admin"):
         return html_resp(200, ADMIN_PORTAL_HTML)
 
-    if method == "GET" and path == "/pos":
+    if method == "GET" and path in ("/pos", "/ios", "/ios/"):
         if APK_ASSET_HTML.exists():
             return html_resp(200, APK_ASSET_HTML.read_text(encoding="utf-8"))
         return html_resp(404, "<h1>POS UI asset not found</h1>")
+
+    if method == "GET" and path == "/manifest.webmanifest":
+        manifest = {
+            "name": "LaundryExpress POS",
+            "short_name": "LaundryExpress",
+            "description": "LaundryExpress POS Billing, Order Tracking, Thermal Receipt & Multi-Store SaaS Platform",
+            "start_url": "/ios",
+            "scope": "/",
+            "display": "standalone",
+            "orientation": "any",
+            "background_color": "#F8FAFC",
+            "theme_color": "#0369A1",
+            "icons": [
+                {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
+                {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+            ],
+        }
+        raw_m = json.dumps(manifest).encode("utf-8")
+        return (
+            200,
+            [
+                ("Content-Type", "application/manifest+json; charset=utf-8"),
+                ("Content-Length", str(len(raw_m))),
+                ("Cache-Control", "public, max-age=3600"),
+            ],
+            raw_m,
+        )
+
+    if method == "GET" and path == "/ios-sw.js":
+        raw_sw = IOS_SERVICE_WORKER_JS.encode("utf-8")
+        return (
+            200,
+            [
+                ("Content-Type", "application/javascript; charset=utf-8"),
+                ("Content-Length", str(len(raw_sw))),
+                ("Service-Worker-Allowed", "/"),
+                ("Cache-Control", "no-cache"),
+            ],
+            raw_sw,
+        )
+
+    if method == "GET" and path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/icon-192.png", "/icon-512.png", "/favicon.ico"):
+        sz = 512 if "512" in path else (192 if "192" in path else 180)
+        png = generate_app_icon_png(sz)
+        return (
+            200,
+            [
+                ("Content-Type", "image/png"),
+                ("Content-Length", str(len(png))),
+                ("Cache-Control", "public, max-age=86400"),
+            ],
+            png,
+        )
+
+    if method == "GET" and path == "/download-ipa":
+        if FINAL_IPA_PATH.exists():
+            ipa = FINAL_IPA_PATH.read_bytes()
+            return (
+                200,
+                [
+                    ("Content-Type", "application/octet-stream"),
+                    ("Content-Disposition", 'attachment; filename="LaundryExpressPOS-iOS.ipa"'),
+                    ("Content-Length", str(len(ipa))),
+                    ("Cache-Control", "no-store"),
+                ],
+                ipa,
+            )
+        return json_resp(404, {"ok": False, "message": "Native IPA artifact is built via GitHub Actions macOS runner (.github/workflows/build_ios_ipa.yml) or install directly on iPhone/iPad via /ios"})
 
     if method == "GET" and (path == "/track" or path.startswith("/t/") or path == "/api/v1/public/track"):
         req_shop_id = 0
@@ -3287,7 +3471,8 @@ function renderRoot() {
           <button class="nav-item ${currentTab==='messaging'?'active':''}" onclick="setTab('messaging')">WhatsApp & Webhooks</button>
           <button class="nav-item ${currentTab==='support'?'active':''}" onclick="setTab('support')">Privacy Support & Audit</button>
           <hr style="border:none;border-top:1px solid #1E293B;margin:16px 0">
-          <a href="/download-apk" style="display:block;color:#4ADE80;text-decoration:none;font-size:13px;font-weight:700;padding:8px 0">⬇ Download LaundryExpressPOS.apk</a>
+          <a href="/download-apk" style="display:block;color:#4ADE80;text-decoration:none;font-size:13px;font-weight:700;padding:6px 0">⬇ Download Android APK</a>
+          <a href="/ios" target="_blank" style="display:block;color:#38BDF8;text-decoration:none;font-size:13px;font-weight:700;padding:6px 0">🍎 Open Dedicated iOS App (/ios)</a>
         </div>
         <div>
           <button class="btn btn-rose" style="width:100%" onclick="adminLogout()">Sign Out</button>

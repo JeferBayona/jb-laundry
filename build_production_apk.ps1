@@ -63,6 +63,11 @@ $html = [regex]::Replace($html, '/\*__CLOUD_URL__\*/[\s\S]*?/\*__END_CLOUD_URL__
 
 Write-Host "Configured APK -> v$verName (Build #$verCode) | ProductionSaaSMode=$prodBool | CloudApiUrl=$apiUrl" -ForegroundColor Yellow
 
+# 4. Sync iOS Application Bundle (Resources/jblaundry.html, Info.plist, project.yml, Assets.xcassets)
+if (Test-Path "$projectRoot\ios_app\sync_ios_assets.py") {
+    & python "$projectRoot\ios_app\sync_ios_assets.py"
+}
+
 & powershell -ExecutionPolicy Bypass -File "$projectRoot\android_apk_build\build_apk.ps1"
 
 Write-Host ""

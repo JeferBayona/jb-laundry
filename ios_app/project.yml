@@ -1,0 +1,35 @@
+name: LaundryExpressPOS
+options:
+  bundleIdPrefix: com.jbtechnologies
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.0"
+settings:
+  base:
+    MARKETING_VERSION: "1.0.16"
+    CURRENT_PROJECT_VERSION: "16"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  LaundryExpressPOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: LaundryExpressPOS
+        excludes:
+          - "Info.plist"
+          - "Resources/**"
+      - path: LaundryExpressPOS/Resources/jblaundry.html
+        buildPhase: resources
+    info:
+      path: LaundryExpressPOS/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jbtechnologies.jblaundry
+        PRODUCT_NAME: LaundryExpressPOS
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: LaundryExpressPOS/Info.plist
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""

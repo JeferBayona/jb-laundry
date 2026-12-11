@@ -2,7 +2,15 @@
 <html lang="en" dir="ltr">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="LaundryExpress">
+<meta name="theme-color" content="#0369A1">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <title>LaundryExpress POS</title>
 <style>
   :root {
@@ -26,13 +34,15 @@
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
     background: var(--slate-50);
     color: var(--slate-900);
-    padding-bottom: 76px;
+    padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+    -webkit-text-size-adjust: 100%;
   }
-  button, input, select, textarea { font-family: inherit; font-size: 15px; }
+  button { font-family: inherit; font-size: 15px; }
+  input, select, textarea { font-family: inherit; font-size: 16px; }
   .topbar {
     position: sticky; top: 0; z-index: 40;
     background: var(--primary-dark); color: #fff;
-    padding: 12px 16px;
+    padding: calc(12px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 12px calc(16px + env(safe-area-inset-left, 0px));
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     box-shadow: 0 2px 8px rgba(0,0,0,0.12);
   }
@@ -115,7 +125,16 @@
   .bottom-nav {
     position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
     background: #fff; border-top: 1px solid var(--slate-200);
-    display: flex; justify-content: space-around; padding: 6px 4px;
+    display: flex; justify-content: space-around;
+    padding: 6px calc(4px + env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) calc(4px + env(safe-area-inset-left, 0px));
+  }
+  .jb-web-toast {
+    position: fixed; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%); z-index: 200;
+    background: rgba(15, 23, 42, 0.94); color: #fff;
+    padding: 10px 16px; border-radius: 999px; font-size: 13px; font-weight: 700;
+    max-width: 92vw; text-align: center; box-shadow: 0 6px 20px rgba(0,0,0,0.22);
+    pointer-events: none; transition: opacity 0.2s ease;
   }
   .nav-btn {
     background: none; border: none; color: var(--slate-500);
@@ -159,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 15 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.15" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 16 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.16" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -418,7 +437,8 @@
     showStoreSwitcherModal: false,
     switchingStore: false,
     pendingAppUpdate: null,
-    dismissedUpdateCode: 0
+    dismissedUpdateCode: 0,
+    dismissedIosInstallBanner: false
   };
 
   window.__handleAndroidBack = function() {
@@ -450,10 +470,64 @@
     } catch (e) {}
   }
 
+  function isIosDevice() {
+    if (window.__JB_IOS_NATIVE__) return true;
+    const ua = (navigator && navigator.userAgent) ? navigator.userAgent : "";
+    if (/iPad|iPhone|iPod/i.test(ua)) return true;
+    return !!(navigator && navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  }
+
+  function isStandaloneIosApp() {
+    if (window.__JB_IOS_NATIVE__) return true;
+    if (window.navigator && window.navigator.standalone === true) return true;
+    try {
+      return !!(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function shouldShowIosHomeScreenGuide() {
+    return !!(isIosDevice() && !isStandaloneIosApp() && !ui.dismissedIosInstallBanner && !(window.JBAndroid && !window.__JB_IOS_NATIVE__));
+  }
+
+  function renderIosInstallBanner() {
+    if (!shouldShowIosHomeScreenGuide()) return "";
+    return (
+      '<div style="background:linear-gradient(135deg,#0F172A,#1E293B);color:#fff;padding:12px 14px;border-bottom:1px solid #334155;font-size:12px;line-height:1.45">' +
+        '<div class="row-between" style="align-items:flex-start;gap:10px">' +
+          '<div>' +
+            '<div style="font-weight:800;font-size:13px;color:#38BDF8;margin-bottom:3px">🍎 Install LaundryExpress POS on iPhone / iPad</div>' +
+            '<div>Tap Safari\'s <b>Share (⬆️)</b> button below, then tap <b>"Add to Home Screen"</b> → <b>"Add"</b> for the full-screen iOS app with offline mode!</div>' +
+          '</div>' +
+          '<button type="button" id="btn-dismiss-ios-guide" style="background:rgba(255,255,255,0.16);color:#fff;border:none;border-radius:8px;padding:5px 9px;font-size:12px;font-weight:800;cursor:pointer">✕</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  let __webToastTimer = null;
   function toast(msg) {
+    if (!msg) return;
     if (window.JBAndroid && window.JBAndroid.showToast) {
       window.JBAndroid.showToast(msg);
+      return;
     }
+    try {
+      let el = document.getElementById("jb-web-toast-el");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "jb-web-toast-el";
+        el.className = "jb-web-toast";
+        document.body.appendChild(el);
+      }
+      el.textContent = String(msg);
+      el.style.opacity = "1";
+      if (__webToastTimer) clearTimeout(__webToastTimer);
+      __webToastTimer = setTimeout(function() {
+        if (el) el.style.opacity = "0";
+      }, 3000);
+    } catch (e) {}
   }
 
   function t(key) {
@@ -699,8 +773,11 @@
     const cleanPhone = (phone || "").replace(/[^0-9+]/g, "");
     if (window.JBAndroid && window.JBAndroid.openSms) {
       window.JBAndroid.openSms(cleanPhone, text);
+    } else if (isIosDevice()) {
+      // Apple iOS Messages URI format uses '&body=' after recipient digits
+      window.location.href = "sms:" + cleanPhone + "&body=" + encodeURIComponent(text || "");
     } else {
-      window.location.href = "sms:" + cleanPhone + "?body=" + encodeURIComponent(text);
+      window.location.href = "sms:" + cleanPhone + "?body=" + encodeURIComponent(text || "");
     }
   }
 
@@ -1953,8 +2030,9 @@
     const root = document.getElementById("app");
 
     if (!state.currentUser) {
-      root.innerHTML = renderAuthScreen() + (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
+      root.innerHTML = renderIosInstallBanner() + renderAuthScreen() + (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
       bindAuthEvents();
+      bindIosBannerEvents();
       bindUpdateModalEvents();
       return;
     }
@@ -2000,6 +2078,7 @@
         '</div>' +
       '</div>' +
       (isReadOnly() ? '<div class="readonly-banner">🔒 ' + escapeHtml(t("readOnlyMsg")) + '</div>' : '') +
+      renderIosInstallBanner() +
       '<div class="container">' + bodyHtml + '</div>' +
       renderBottomNav() +
       (ui.showStoreSwitcherModal && allowSwitcher ? renderStoreSwitcherModal() : '') +
@@ -2010,7 +2089,16 @@
       (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
 
     bindAppEvents();
+    bindIosBannerEvents();
     bindUpdateModalEvents();
+  }
+
+  function bindIosBannerEvents() {
+    const disBtn = document.getElementById("btn-dismiss-ios-guide");
+    if (disBtn) disBtn.onclick = () => {
+      ui.dismissedIosInstallBanner = true;
+      render();
+    };
   }
 
   function renderAuthScreen() {
@@ -2995,6 +3083,7 @@
   }
 
   function renderUpdateModal(upd) {
+    const onIosOrWeb = isIosDevice() || !(window.JBAndroid && window.JBAndroid.downloadApkUpdate && !window.__JB_IOS_NATIVE__);
     return (
       '<div class="modal-backdrop" style="z-index:120">' +
         '<div class="modal" onclick="event.stopPropagation()">' +
@@ -3006,7 +3095,7 @@
             '<div>' + escapeHtml(upd.release_notes) + '</div>' +
           '</div>' +
           '<div style="font-size:12px;color:var(--green);font-weight:700;margin-bottom:14px">✓ All your laundry orders, customers, and login stay safely saved during update.</div>' +
-          '<button class="btn btn-green" id="btn-install-ota-update">⬇ Download & Install Update Now</button>' +
+          '<button class="btn btn-green" id="btn-install-ota-update">' + (onIosOrWeb ? '🚀 Apply Latest Update Now' : '⬇ Download & Install Update Now') + '</button>' +
           (!upd.force_update ? '<button class="btn btn-outline" id="btn-dismiss-ota-update" style="margin-top:8px">Remind Me Later</button>' : '') +
         '</div>' +
       '</div>'
@@ -3015,13 +3104,29 @@
 
   function bindUpdateModalEvents() {
     const dlBtn = document.getElementById("btn-install-ota-update");
-    if (dlBtn) dlBtn.onclick = () => {
+    if (dlBtn) dlBtn.onclick = async () => {
       const upd = ui.pendingAppUpdate;
       if (!upd) return;
-      if (window.JBAndroid && window.JBAndroid.downloadApkUpdate) {
+      if (window.JBAndroid && window.JBAndroid.downloadApkUpdate && !window.__JB_IOS_NATIVE__) {
         window.JBAndroid.downloadApkUpdate(upd.download_url);
+      } else if (window.__JB_IOS_NATIVE__ && window.JBAndroid && window.JBAndroid.applyIosLiveUpdate) {
+        window.JBAndroid.applyIosLiveUpdate();
       } else {
-        window.open(upd.download_url, "_blank");
+        try {
+          if (navigator.serviceWorker) {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            for (let i = 0; i < regs.length; i++) {
+              try { await regs[i].update(); } catch (e) {}
+            }
+          }
+          if (window.caches && window.caches.keys) {
+            const keys = await window.caches.keys();
+            for (let k = 0; k < keys.length; k++) {
+              await window.caches.delete(keys[k]);
+            }
+          }
+        } catch (e) {}
+        window.location.href = (window.location.pathname || "/ios") + "?v=" + upd.version_code;
       }
     };
     const laterBtn = document.getElementById("btn-dismiss-ota-update");
@@ -3621,29 +3726,43 @@
 
     // Reports Excel (.xlsx) Summary of Orders Export
     const csvBtn = document.getElementById("btn-export-csv");
-    if (csvBtn) csvBtn.onclick = () => {
+    if (csvBtn) csvBtn.onclick = async () => {
       try {
         const xlsxBytes = buildOrdersSummaryXlsxBytes(state.orders || []);
         const safeShop = String(state.shop.name || "LaundryExpressPOS").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "LaundryExpressPOS";
         const dateTag = new Date().toISOString().slice(0, 10);
         const fileName = safeShop + "_Orders_Summary_" + dateTag + ".xlsx";
+        const mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
         if (window.JBAndroid && window.JBAndroid.saveAndShareExcel) {
           window.JBAndroid.saveAndShareExcel(fileName, uint8ToBase64(xlsxBytes));
-        } else {
-          const blob = new Blob([xlsxBytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = fileName;
-          document.body.appendChild(a);
-          a.click();
-          setTimeout(() => {
-            document.body.removeChild(a);
-            URL.revokeObjectURL(url);
-          }, 500);
-          toast("Downloaded " + fileName);
+          return;
         }
+        // Native iOS Safari / Standalone PWA Share Sheet ("Save to Files", AirDrop, Mail, WhatsApp, Numbers/Excel)
+        if (isIosDevice() && typeof File === "function" && navigator.canShare && navigator.share) {
+          try {
+            const xlsxFile = new File([xlsxBytes], fileName, { type: mimeType });
+            if (navigator.canShare({ files: [xlsxFile] })) {
+              await navigator.share({ files: [xlsxFile], title: fileName });
+              toast("Shared " + fileName);
+              return;
+            }
+          } catch (shareErr) {
+            if (shareErr && shareErr.name === "AbortError") return;
+          }
+        }
+        const blob = new Blob([xlsxBytes], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+        }, 500);
+        toast("Downloaded " + fileName);
       } catch (err) {
         toast("Export failed: " + (err && err.message ? err.message : "Unknown error"));
       }
@@ -4013,6 +4132,18 @@
       tryCloudSync(false);
     }
   });
+
+  // Register offline Service Worker & persistent storage for iOS Standalone Home Screen App
+  try {
+    if (window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0) {
+      if (navigator.serviceWorker && navigator.serviceWorker.register) {
+        navigator.serviceWorker.register("/ios-sw.js").catch(function() {});
+      }
+      if (navigator.storage && navigator.storage.persist) {
+        navigator.storage.persist().catch(function() {});
+      }
+    }
+  } catch (e) {}
 
   render();
   checkForAppUpdate(false);
