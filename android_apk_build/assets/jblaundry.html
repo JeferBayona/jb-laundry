@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 23 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.23" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 24 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.24" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -264,6 +264,124 @@
     if (!item || item.unit !== "per_load") return "";
     if (item.kgRange && String(item.kgRange).trim()) return String(item.kgRange).trim().replace(/Minimum Load/gi, "Maximum Load");
     return buildKgRangeLabel(item.minKg, item.maxKg, !!item.isMinLoad);
+  }
+
+  function getLoadBracketCap(item) {
+    if (!item || item.unit !== "per_load") return 0;
+    const mn = Math.max(0, Number(item.minKg) || 0);
+    const mx = Math.max(0, Number(item.maxKg) || 0);
+    return mx > 0 ? mx : mn;
+  }
+
+  function getLoadServiceFamilies() {
+    const loadItems = (state.catalog || []).filter(it => it && it.unit === "per_load" && getLoadBracketCap(it) > 0);
+    const byName = {};
+    const nameOrder = [];
+    loadItems.forEach(it => {
+      const k = String(it.en || "").trim().toLowerCase();
+      if (!k) return;
+      if (!byName[k]) { byName[k] = []; nameOrder.push(k); }
+      byName[k].push(it);
+    });
+    const families = [];
+    nameOrder.forEach(k => {
+      const group = byName[k];
+      const caps = group.map(getLoadBracketCap);
+      const hasDupCap = caps.some((c, i) => caps.indexOf(c) !== i);
+      const distinctSvc = Array.from(new Set(group.map(x => String(x.svcEn || "").trim().toLowerCase())));
+      const sortTiers = arr => arr.slice().sort((a, b) => {
+        const ca = getLoadBracketCap(a), cb = getLoadBracketCap(b);
+        if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+        if (!!a.isMinLoad !== !!b.isMinLoad) return a.isMinLoad ? -1 : 1;
+        return (Number(a.minKg) || 0) - (Number(b.minKg) || 0);
+      });
+      if (hasDupCap && distinctSvc.length > 1) {
+        distinctSvc.forEach(sk => {
+          const sub = group.filter(x => String(x.svcEn || "").trim().toLowerCase() === sk);
+          if (sub.length > 0) {
+            families.push({
+              key: k + "||" + sk,
+              label: sub[0].en + (sub[0].svcEn ? (" (" + sub[0].svcEn + ")") : ""),
+              subLabel: sub[0].svcEn || "",
+              items: sortTiers(sub)
+            });
+          }
+        });
+      } else {
+        families.push({
+          key: k,
+          label: group[0].en,
+          subLabel: group[0].svcEn || "",
+          items: sortTiers(group)
+        });
+      }
+    });
+    return families;
+  }
+
+  function computeServiceLoadSplit(familyOrItems, weightKg) {
+    const w = Math.round((Number(weightKg) || 0) * 1000) / 1000;
+    if (!(w > 0)) return null;
+    const rawItems = Array.isArray(familyOrItems) ? familyOrItems : ((familyOrItems && familyOrItems.items) || []);
+    const brackets = rawItems.filter(it => it && it.unit === "per_load" && getLoadBracketCap(it) > 0).sort((a, b) => {
+      const ca = getLoadBracketCap(a), cb = getLoadBracketCap(b);
+      if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+      if (!!a.isMinLoad !== !!b.isMinLoad) return a.isMinLoad ? -1 : 1;
+      return (Number(a.minKg) || 0) - (Number(b.minKg) || 0);
+    });
+    if (brackets.length === 0) return null;
+    const maxTier = brackets[brackets.length - 1];
+    const maxCap = getLoadBracketCap(maxTier);
+    if (!(maxCap > 0)) return null;
+
+    let rem = w;
+    const steps = [];
+    let guard = 0;
+    while (rem > maxCap + 1e-6 && guard < 200) {
+      steps.push({ item: maxTier, actualKg: maxCap, isRemainder: false });
+      rem = Math.round((rem - maxCap) * 1000) / 1000;
+      guard++;
+    }
+    if (rem > 1e-6) {
+      const chosen = brackets.find(b => rem <= getLoadBracketCap(b) + 1e-6) || maxTier;
+      steps.push({ item: chosen, actualKg: rem, isRemainder: steps.length > 0 });
+    }
+
+    const lines = [];
+    let totalAmount = 0;
+    const stepMapByItemId = {};
+    steps.forEach((st, idx) => {
+      const it = st.item;
+      const rate = roundDec(it.rate);
+      totalAmount = roundDec(totalAmount + rate);
+      const badge = getCatalogRangeBadge(it);
+      const stepLabel = "Load " + (idx + 1) + " (" + (st.isRemainder ? ("remaining " + fmtKgNum(st.actualKg) + "kg") : (fmtKgNum(st.actualKg) + "kg")) + ")";
+      if (!stepMapByItemId[it.id]) stepMapByItemId[it.id] = [];
+      stepMapByItemId[it.id].push("Load " + (idx + 1) + ": " + fmtKgNum(st.actualKg) + "kg");
+      const existing = lines.find(l => Number(l.item.id) === Number(it.id));
+      if (existing) {
+        existing.qty += 1;
+        existing.lineTotal = roundDec(existing.qty * rate);
+        existing.stepLabels.push(stepLabel);
+      } else {
+        lines.push({
+          item: it,
+          qty: 1,
+          rate: rate,
+          lineTotal: rate,
+          badge: badge,
+          stepLabels: [stepLabel]
+        });
+      }
+    });
+    return {
+      totalKg: w,
+      totalLoads: steps.length,
+      totalAmount: totalAmount,
+      steps: steps,
+      lines: lines,
+      stepMapByItemId: stepMapByItemId
+    };
   }
 
   function doesLoadBracketMatchKg(item, weightKg) {
@@ -534,6 +652,7 @@
     walkInName: "",
     walkInMobile: "",
     posFilterKg: "",
+    posSplitServiceKey: "",
     discountType: "fixed",
     discountVal: 0,
     applyTax: Boolean(state.shop && state.shop.vatEnabled),
@@ -3055,6 +3174,13 @@
   function renderPosBilling() {
     const calc = computeCartTotals();
     const selectedCust = state.customers.find(c => c.id === ui.selectedCustomerId);
+    const loadFamilies = getLoadServiceFamilies();
+    let activeFamily = loadFamilies.find(f => f.key === ui.posSplitServiceKey) || loadFamilies[0] || null;
+    if (activeFamily && ui.posSplitServiceKey !== activeFamily.key) {
+      ui.posSplitServiceKey = activeFamily.key;
+    }
+    const parsedSplitKg = parseFloat(String(ui.posFilterKg || "").trim());
+    const activeSplit = (activeFamily && parsedSplitKg > 0) ? computeServiceLoadSplit(activeFamily, parsedSplitKg) : null;
 
     return (
       '<div class="pos-layout">' +
@@ -3078,14 +3204,41 @@
               '</div>'
             ) : '<div style="font-size:13px;color:var(--green);font-weight:700">✓ ' + escapeHtml(selectedCust.name + " · " + selectedCust.mobile) + '</div>') +
           '</div>' +
+          (loadFamilies.length > 0 ? (
+            '<div class="card" style="margin-top:10px;border:1.5px solid #BAE6FD;background:#F0F9FF">' +
+              '<div class="row-between" style="margin-bottom:6px;flex-wrap:wrap;gap:4px">' +
+                '<strong style="font-size:13px;color:#0369A1">⚖️ Auto-Split Total Kg into Loads (e.g. 15kg → 10-13kg + 9kg)</strong>' +
+                '<span style="font-size:11px;color:var(--slate-500)">Supports multiple loads & multiple services</span>' +
+              '</div>' +
+              '<div class="row" style="flex-wrap:wrap;gap:8px">' +
+                '<div style="flex:1.4;min-width:175px">' +
+                  '<select class="input" id="pos-split-service" style="min-height:40px;padding:6px 10px;font-size:13px;background:#fff">' +
+                    loadFamilies.map(f => '<option value="' + escapeHtml(f.key) + '" ' + (activeFamily && activeFamily.key === f.key ? 'selected' : '') + '>' + escapeHtml(f.label) + '</option>').join("") +
+                  '</select>' +
+                '</div>' +
+                '<div style="flex:1;min-width:135px;display:flex;align-items:center;gap:5px;background:#fff;border:1.5px solid var(--slate-300);border-radius:12px;padding:0 10px;min-height:40px">' +
+                  '<span style="font-size:12px;font-weight:800;color:#0369A1;white-space:nowrap">Total Kg:</span>' +
+                  '<input id="pos-weight-helper" type="text" inputmode="decimal" placeholder="e.g. 15" value="' + escapeHtml(ui.posFilterKg) + '" style="width:100%;min-height:36px;font-size:14px;font-weight:700;border:none;outline:none;background:transparent">' +
+                  (ui.posFilterKg ? '<button type="button" id="btn-clear-weight-helper" style="border:none;background:none;color:var(--slate-500);font-weight:800;cursor:pointer;padding:2px 4px">✕</button>' : '') +
+                '</div>' +
+              '</div>' +
+              (activeSplit ? (
+                '<div style="margin-top:9px;background:#fff;border:1px solid #BAE6FD;border-radius:11px;padding:9px 11px;font-size:12.5px">' +
+                  '<div style="font-weight:800;color:#0F172A;margin-bottom:5px">Recommended Split for ' + fmtKgNum(activeSplit.totalKg) + 'kg — ' + escapeHtml(activeFamily.label) + ' (' + activeSplit.totalLoads + (activeSplit.totalLoads === 1 ? ' Load' : ' Loads') + '):</div>' +
+                  activeSplit.steps.map((st, idx) => (
+                    '<div class="row-between" style="padding:3px 0;border-top:' + (idx > 0 ? '1px dashed var(--slate-200)' : 'none') + '">' +
+                      '<span><b>Load ' + (idx + 1) + ':</b> ' + escapeHtml(getCatalogRangeBadge(st.item)) + ' <span style="color:var(--slate-500)">(' + (st.isRemainder ? ('remaining ' + fmtKgNum(st.actualKg) + 'kg') : (fmtKgNum(st.actualKg) + 'kg')) + ')</span></span>' +
+                      '<b style="color:var(--green)">' + fmtMoney(st.item.rate) + '</b>' +
+                    '</div>'
+                  )).join("") +
+                  '<button type="button" class="btn btn-green btn-sm" id="btn-apply-kg-split" style="width:100%;margin-top:8px;min-height:40px;font-size:13px" ' + (isReadOnly() ? 'disabled' : '') + '>＋ Add ' + fmtKgNum(activeSplit.totalKg) + 'kg Split to Bill (' + activeSplit.totalLoads + (activeSplit.totalLoads === 1 ? ' Load' : ' Loads') + ' · ' + fmtMoney(activeSplit.totalAmount) + ')</button>' +
+                '</div>'
+              ) : '') +
+            '</div>'
+          ) : '') +
           '<div class="row-between" style="margin:12px 0 8px;flex-wrap:wrap;gap:6px">' +
             '<strong style="font-size:14px">Garments & Services (Tap Tile to Add)</strong>' +
             '<div class="row" style="flex-wrap:wrap;gap:6px">' +
-              '<div style="display:flex;align-items:center;gap:5px;background:#fff;border:1.5px solid var(--slate-200);border-radius:10px;padding:3px 8px">' +
-                '<span style="font-size:11px;font-weight:800;color:var(--slate-700)">⚖️ Check Kg:</span>' +
-                '<input class="input" id="pos-weight-helper" type="number" step="0.5" min="0" placeholder="e.g. 9 or 11.5" value="' + escapeHtml(ui.posFilterKg) + '" style="width:92px;min-height:30px;padding:3px 6px;font-size:13px;border:none;background:transparent">' +
-                (ui.posFilterKg ? '<button type="button" id="btn-clear-weight-helper" style="border:none;background:none;color:var(--slate-500);font-weight:800;cursor:pointer">✕</button>' : '') +
-              '</div>' +
               (isOwnerRole() && !isReadOnly()
                 ? '<button type="button" class="btn btn-primary btn-sm" id="btn-pos-add-catalog" style="min-height:36px;padding:5px 12px;font-size:12px">＋ Add Item / Service</button>'
                 : '') +
@@ -3099,7 +3252,8 @@
                   const name = item.en;
                   const svc = item.svcEn;
                   const rngBadge = getCatalogRangeBadge(item);
-                  const kgMatched = doesLoadBracketMatchKg(item, ui.posFilterKg);
+                  const splitNotes = (activeSplit && activeSplit.stepMapByItemId[item.id]) ? activeSplit.stepMapByItemId[item.id] : null;
+                  const kgMatched = splitNotes ? true : (!activeSplit && doesLoadBracketMatchKg(item, parsedSplitKg));
                   const badgeQtyText = inCart
                     ? (item.unit === "per_kg" ? (inCart.qty.toFixed(1) + " kg") : (item.unit === "per_load" ? (inCart.qty + (inCart.qty === 1 ? " load" : " loads")) : inCart.qty))
                     : "";
@@ -3109,7 +3263,7 @@
                       '<div style="font-weight:800;font-size:14px;line-height:1.25;padding-inline-end:' + (inCart ? '56px' : '0') + '">' + escapeHtml(name) + '</div>' +
                       (rngBadge ? (
                         '<div style="margin-top:4px">' +
-                          '<span style="display:inline-block;font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (kgMatched ? '#16A34A;color:#fff' : '#E0F2FE;color:#0369A1') + '">⚖️ ' + escapeHtml(rngBadge) + (kgMatched ? ' ✓' : '') + '</span>' +
+                          '<span style="display:inline-block;font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (kgMatched ? '#16A34A;color:#fff' : '#E0F2FE;color:#0369A1') + '">⚖️ ' + escapeHtml(rngBadge) + (splitNotes ? (' · ' + escapeHtml(splitNotes.join(", "))) : (kgMatched ? ' ✓' : '')) + '</span>' +
                         '</div>'
                       ) : '') +
                       '<div>' +
@@ -4125,6 +4279,18 @@
             '</select>' +
             '<button type="button" class="btn btn-outline btn-sm" id="btn-edit-add-item" style="white-space:nowrap">＋ Add</button>' +
           '</div>' +
+          (getLoadServiceFamilies().length > 0 ? (
+            '<div style="margin-top:6px;background:#F0F9FF;border:1px solid #BAE6FD;border-radius:10px;padding:7px 9px">' +
+              '<div style="font-size:11px;font-weight:800;color:#0369A1;margin-bottom:5px">⚖️ Auto-Split Total Kg into Loads (e.g. 15kg → 10-13kg + 9kg)</div>' +
+              '<div class="row" style="flex-wrap:wrap;gap:6px">' +
+                '<select class="input" id="edit-split-service" style="flex:1.4;min-width:140px;min-height:36px;padding:4px 8px;font-size:12px">' +
+                  getLoadServiceFamilies().map(f => '<option value="' + escapeHtml(f.key) + '" ' + (d.splitServiceKey === f.key ? 'selected' : '') + '>' + escapeHtml(f.label) + '</option>').join("") +
+                '</select>' +
+                '<input class="input" id="edit-split-kg" type="text" inputmode="decimal" placeholder="Total kg (e.g. 15)" value="' + escapeHtml(d.splitKg || "") + '" style="width:120px;min-height:36px;padding:4px 8px;font-size:12px">' +
+                '<button type="button" class="btn btn-primary btn-sm" id="btn-edit-split-add" style="min-height:36px;white-space:nowrap;font-size:12px">＋ Split & Add</button>' +
+              '</div>' +
+            '</div>'
+          ) : '') +
           '<div class="row" style="margin-top:8px;flex-wrap:wrap">' +
             '<div class="field" style="flex:1;min-width:120px"><label>Discount (₱)</label><input class="input" type="number" min="0" step="0.5" id="edit-discount" value="' + (Number(d.discountVal) || 0) + '"></div>' +
             '<div class="field" style="flex:1;min-width:140px"><label>Ready Date</label><input class="input" type="date" id="edit-ready-date" value="' + escapeHtml(d.expectedDate) + '"></div>' +
@@ -4545,6 +4711,11 @@
     const wMob = document.getElementById("pos-walkin-mobile");
     if (wMob) wMob.oninput = () => { ui.walkInMobile = wMob.value; };
 
+    const splitSvcSel = document.getElementById("pos-split-service");
+    if (splitSvcSel) splitSvcSel.onchange = () => {
+      ui.posSplitServiceKey = splitSvcSel.value;
+      render();
+    };
     const weightHelper = document.getElementById("pos-weight-helper");
     if (weightHelper) weightHelper.oninput = () => {
       ui.posFilterKg = weightHelper.value;
@@ -4554,6 +4725,24 @@
     };
     const clearWeightHelper = document.getElementById("btn-clear-weight-helper");
     if (clearWeightHelper) clearWeightHelper.onclick = () => { ui.posFilterKg = ""; render(); };
+    const applySplitBtn = document.getElementById("btn-apply-kg-split");
+    if (applySplitBtn) applySplitBtn.onclick = () => {
+      if (isReadOnly()) return;
+      const fams = getLoadServiceFamilies();
+      const fam = fams.find(f => f.key === ui.posSplitServiceKey) || fams[0];
+      const kgVal = parseFloat(String(ui.posFilterKg || "").trim());
+      const sp = (fam && kgVal > 0) ? computeServiceLoadSplit(fam, kgVal) : null;
+      if (!sp || sp.lines.length === 0) return;
+      sp.lines.forEach(ln => {
+        const cat = ln.item;
+        const ex = ui.cart.find(c => Number(c.id) === Number(cat.id));
+        if (ex) ex.qty = roundDec(ex.qty + ln.qty);
+        else ui.cart.push({ id: cat.id, name: formatCatalogCartName(cat), svc: cat.svcEn, unit: cat.unit, rate: cat.rate, qty: ln.qty });
+      });
+      ui.posFilterKg = "";
+      render();
+      toast("Added " + fmtKgNum(sp.totalKg) + "kg (" + sp.totalLoads + (sp.totalLoads === 1 ? " load" : " loads") + "): " + sp.lines.map(l => l.qty + "x " + l.badge).join(" + "));
+    };
 
     const posAddCatBtn = document.getElementById("btn-pos-add-catalog");
     if (posAddCatBtn) posAddCatBtn.onclick = () => {
@@ -4986,6 +5175,29 @@
         if (existing) existing.qty = roundDec((Number(existing.qty) || 0) + 1);
         else d.items.push({ id: cat.id, name: formatCatalogCartName(cat), svc: cat.svcEn, unit: cat.unit, rate: Number(cat.rate) || 0, qty: 1 });
         render();
+      };
+      const editSplitSvc = document.getElementById("edit-split-service");
+      if (editSplitSvc) editSplitSvc.onchange = () => { d.splitServiceKey = editSplitSvc.value; };
+      const editSplitKg = document.getElementById("edit-split-kg");
+      if (editSplitKg) editSplitKg.oninput = () => { d.splitKg = editSplitKg.value; };
+      const editSplitBtn = document.getElementById("btn-edit-split-add");
+      if (editSplitBtn) editSplitBtn.onclick = () => {
+        const fams = getLoadServiceFamilies();
+        const key = (editSplitSvc ? editSplitSvc.value : d.splitServiceKey) || (fams[0] && fams[0].key) || "";
+        const fam = fams.find(f => f.key === key) || fams[0];
+        const kgVal = parseFloat(String((editSplitKg ? editSplitKg.value : d.splitKg) || "").trim());
+        if (!(kgVal > 0)) { toast("Enter total laundry kg to auto-split (e.g. 15)."); return; }
+        const sp = fam ? computeServiceLoadSplit(fam, kgVal) : null;
+        if (!sp || sp.lines.length === 0) return;
+        sp.lines.forEach(ln => {
+          const cat = ln.item;
+          const existing = d.items.find(i => String(i.id) === String(cat.id));
+          if (existing) existing.qty = roundDec((Number(existing.qty) || 0) + ln.qty);
+          else d.items.push({ id: cat.id, name: formatCatalogCartName(cat), svc: cat.svcEn, unit: cat.unit, rate: Number(cat.rate) || 0, qty: ln.qty });
+        });
+        d.splitKg = "";
+        render();
+        toast("Added " + fmtKgNum(sp.totalKg) + "kg split: " + sp.lines.map(l => l.qty + "x " + l.badge).join(" + "));
       };
       const closeEdit = () => { ui.editOrderDraft = null; render(); };
       const ec1 = document.getElementById("btn-edit-close");
