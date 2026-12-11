@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 22 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.22" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 23 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.23" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -247,7 +247,7 @@
     const mx = Math.max(0, Number(maxKg) || 0);
     if (isMinLoad) {
       const top = mx > 0 ? mx : mn;
-      return top > 0 ? (fmtKgNum(top) + "kg (Minimum Load)") : "Minimum Load";
+      return top > 0 ? (fmtKgNum(top) + "kg (Maximum Load)") : "Maximum Load";
     }
     if (mn > 0 && mx > 0) {
       if (Math.abs(mn - mx) < 1e-6) return fmtKgNum(mx) + "kg";
@@ -262,7 +262,7 @@
 
   function getCatalogRangeBadge(item) {
     if (!item || item.unit !== "per_load") return "";
-    if (item.kgRange && String(item.kgRange).trim()) return String(item.kgRange).trim();
+    if (item.kgRange && String(item.kgRange).trim()) return String(item.kgRange).trim().replace(/Minimum Load/gi, "Maximum Load");
     return buildKgRangeLabel(item.minKg, item.maxKg, !!item.isMinLoad);
   }
 
@@ -297,11 +297,11 @@
   }
 
   const DEFAULT_CATALOG = [
-    { id: 101, en: "Wash by Staff (Wash, Dry, and Fold)", svcEn: "With No Detergent and No FabCon", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Minimum Load)", rate: 170.00 },
+    { id: 101, en: "Wash by Staff (Wash, Dry, and Fold)", svcEn: "With No Detergent and No FabCon", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Maximum Load)", rate: 170.00 },
     { id: 102, en: "Wash by Staff (Wash, Dry, and Fold)", svcEn: "With No Detergent and No FabCon", unit: "per_load", minKg: 10, maxKg: 13, isMinLoad: false, kgRange: "10-13kg", rate: 225.00 },
-    { id: 103, en: "Self Service",                        svcEn: "Customer will Wash, Dry, and Fold", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Minimum Load)", rate: 135.00 },
+    { id: 103, en: "Self Service",                        svcEn: "Customer will Wash, Dry, and Fold", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Maximum Load)", rate: 135.00 },
     { id: 104, en: "Self Service",                        svcEn: "Customer will Wash, Dry, and Fold", unit: "per_load", minKg: 10, maxKg: 13, isMinLoad: false, kgRange: "10-13kg", rate: 180.00 },
-    { id: 105, en: "Service including Soap and FabCon",   svcEn: "Wash, Dry, Fold (with Soap & FabCon)", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Minimum Load)", rate: 240.00 },
+    { id: 105, en: "Service including Soap and FabCon",   svcEn: "Wash, Dry, Fold (with Soap & FabCon)", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Maximum Load)", rate: 240.00 },
     { id: 106, en: "Service including Soap and FabCon",   svcEn: "Wash, Dry, Fold (with Soap & FabCon)", unit: "per_load", minKg: 10, maxKg: 13, isMinLoad: false, kgRange: "10-13kg", rate: 295.00 },
     { id: 107, en: "Blanket / Comforter",                 svcEn: "Washing & Drying", unit: "per_piece", rate: 180.00 },
     { id: 108, en: "Bedsheet",                            svcEn: "Washing & Drying", unit: "per_piece", rate: 100.00 }
@@ -475,7 +475,24 @@
         if (!Array.isArray(merged.staffMembers)) merged.staffMembers = [];
         if (!Array.isArray(merged.activeSessions)) merged.activeSessions = [];
         if (!merged.planLimits || typeof merged.planLimits !== "object") merged.planLimits = defaults.planLimits;
+        if (Array.isArray(merged.catalog)) {
+          merged.catalog.forEach(it => {
+            if (it && typeof it.kgRange === "string") {
+              it.kgRange = it.kgRange.replace(/Minimum Load/gi, "Maximum Load");
+            }
+          });
+        }
         if (!merged.storeVaults || typeof merged.storeVaults !== "object") merged.storeVaults = {};
+        Object.keys(merged.storeVaults).forEach(vk => {
+          const vc = merged.storeVaults[vk] && merged.storeVaults[vk].catalog;
+          if (Array.isArray(vc)) {
+            vc.forEach(it => {
+              if (it && typeof it.kgRange === "string") {
+                it.kgRange = it.kgRange.replace(/Minimum Load/gi, "Maximum Load");
+              }
+            });
+          }
+        });
         if (!merged.shop.taxOptionalV1) {
           merged.shop.vatEnabled = false;
           if (!(Number(merged.shop.vatRate) > 0)) merged.shop.vatRate = 12.0;
@@ -4016,7 +4033,7 @@
             '<div style="background:#F0F9FF;border:1.5px solid #BAE6FD;border-radius:12px;padding:11px 12px;margin-bottom:10px">' +
               '<div style="font-size:12px;font-weight:800;color:#0369A1;margin-bottom:8px">⚖️ Editable Kg Range for This Load Price</div>' +
               '<div class="row">' +
-                '<div class="field" style="flex:1;margin-bottom:6px"><label>' + (modalItem.isMinLoad ? 'Minimum Load Kg *' : 'Min Kg *') + '</label>' +
+                '<div class="field" style="flex:1;margin-bottom:6px"><label>' + (modalItem.isMinLoad ? 'Maximum Load Kg *' : 'Min Kg *') + '</label>' +
                   '<input class="input" id="cat-modal-min-kg" type="number" step="0.5" min="0" placeholder="e.g. 9 or 10" value="' + (modalItem.minKg != null && modalItem.minKg !== "" ? modalItem.minKg : "") + '">' +
                 '</div>' +
                 (!modalItem.isMinLoad ? (
@@ -4027,7 +4044,7 @@
               '</div>' +
               '<label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:var(--slate-700);cursor:pointer">' +
                 '<input type="checkbox" id="cat-modal-minload" ' + (modalItem.isMinLoad ? 'checked' : '') + ' style="width:17px;height:17px">' +
-                '<span>Minimum Load Bracket (e.g. 9kg Minimum Load)</span>' +
+                '<span>Maximum Load Bracket (e.g. 9kg Maximum Load)</span>' +
               '</label>' +
               '<div style="margin-top:8px;font-size:12px;color:#0369A1">Range Badge Preview: <b>⚖️ ' + escapeHtml(previewRange) + '</b></div>' +
             '</div>'

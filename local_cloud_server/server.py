@@ -916,7 +916,7 @@ DEFAULT_SHOP_CATALOG: list[dict[str, Any]] = [
         "minKg": 9.0,
         "maxKg": 9.0,
         "isMinLoad": True,
-        "kgRange": "9kg (Minimum Load)",
+        "kgRange": "9kg (Maximum Load)",
         "rate": 170.00,
     },
     {
@@ -938,7 +938,7 @@ DEFAULT_SHOP_CATALOG: list[dict[str, Any]] = [
         "minKg": 9.0,
         "maxKg": 9.0,
         "isMinLoad": True,
-        "kgRange": "9kg (Minimum Load)",
+        "kgRange": "9kg (Maximum Load)",
         "rate": 135.00,
     },
     {
@@ -960,7 +960,7 @@ DEFAULT_SHOP_CATALOG: list[dict[str, Any]] = [
         "minKg": 9.0,
         "maxKg": 9.0,
         "isMinLoad": True,
-        "kgRange": "9kg (Minimum Load)",
+        "kgRange": "9kg (Maximum Load)",
         "rate": 240.00,
     },
     {
@@ -998,7 +998,7 @@ def format_kg_num(v: float) -> str:
 def build_kg_range_label(min_kg: float, max_kg: float, is_min_load: bool) -> str:
     if is_min_load:
         top = max_kg if max_kg > 0 else min_kg
-        return f"{format_kg_num(top)}kg (Minimum Load)" if top > 0 else "Minimum Load"
+        return f"{format_kg_num(top)}kg (Maximum Load)" if top > 0 else "Maximum Load"
     if min_kg > 0 and max_kg > 0:
         if abs(min_kg - max_kg) < 1e-6:
             return f"{format_kg_num(max_kg)}kg"
@@ -1050,7 +1050,7 @@ def sanitize_catalog_items(raw_cat: Any) -> list[dict[str, Any]] | None:
             if max_kg < min_kg and max_kg > 0:
                 min_kg, max_kg = max_kg, min_kg
             is_min_load = bool(it.get("isMinLoad"))
-            custom_lbl = str(it.get("kgRange") or "").strip()[:40]
+            custom_lbl = str(it.get("kgRange") or "").strip().replace("Minimum Load", "Maximum Load").replace("minimum load", "Maximum Load")[:40]
             computed_lbl = build_kg_range_label(min_kg, max_kg, is_min_load)
             entry["minKg"] = min_kg
             entry["maxKg"] = max_kg
