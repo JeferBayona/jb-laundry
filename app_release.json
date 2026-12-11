@@ -1,6 +1,6 @@
 {
-    "version_code":  21,
-    "version_name":  "1.0.21",
-    "release_notes":  "Fixed Cloud OTA Update Broadcaster \u0026 Render multi-worker startup, added persistent Update Available banner, 1-click Admin Re-Broadcast, Editable Kg-Range Laundry Load Services, GCash/Maya, Date-Range Reports, and Cashier Shift Accountability.",
+    "version_code":  22,
+    "version_name":  "1.0.22",
+    "release_notes":  "Made 12% Tax / VAT optional per order (OFF by default — no longer permanently added to totals or receipts unless checked), plus OTA Update Broadcaster \u0026 Editable Kg-Range Laundry Services.",
     "force_update":  false
 }

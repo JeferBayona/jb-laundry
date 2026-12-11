@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 21 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.21" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 22 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.22" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -364,8 +364,9 @@
         vatReg: "",
         currency: "PHP",
         decimals: 2,
-        vatEnabled: true,
+        vatEnabled: false,
         vatRate: 12.0,
+        taxOptionalV1: true,
         paperWidth: 58,
         btPrinterName: "",
         btPrinterAddress: "",
@@ -475,6 +476,17 @@
         if (!Array.isArray(merged.activeSessions)) merged.activeSessions = [];
         if (!merged.planLimits || typeof merged.planLimits !== "object") merged.planLimits = defaults.planLimits;
         if (!merged.storeVaults || typeof merged.storeVaults !== "object") merged.storeVaults = {};
+        if (!merged.shop.taxOptionalV1) {
+          merged.shop.vatEnabled = false;
+          if (!(Number(merged.shop.vatRate) > 0)) merged.shop.vatRate = 12.0;
+          merged.shop.taxOptionalV1 = true;
+          Object.keys(merged.storeVaults).forEach(vk => {
+            if (merged.storeVaults[vk] && merged.storeVaults[vk].shop) {
+              merged.storeVaults[vk].shop.vatEnabled = false;
+              merged.storeVaults[vk].shop.taxOptionalV1 = true;
+            }
+          });
+        }
         if (merged.currentUser && merged.currentUser.role !== "owner" && !merged.currentUser.permissions) {
           merged.currentUser.permissions = Object.assign({}, DEFAULT_STAFF_PERMS);
         }
@@ -507,6 +519,7 @@
     posFilterKg: "",
     discountType: "fixed",
     discountVal: 0,
+    applyTax: Boolean(state.shop && state.shop.vatEnabled),
     paymentMode: "full",
     partialPaid: 0,
     paymentMethod: "cash",
@@ -747,7 +760,8 @@
       : Math.min(subtotal, roundDec(dVal));
 
     const taxable = Math.max(0, roundDec(subtotal - discountAmount));
-    const vatAmount = state.shop.vatEnabled ? roundDec(taxable * (Number(state.shop.vatRate) || 0) / 100) : 0;
+    const taxRate = (Number(state.shop.vatRate) > 0) ? Number(state.shop.vatRate) : 12.0;
+    const vatAmount = ui.applyTax ? roundDec(taxable * taxRate / 100) : 0;
     const total = roundDec(taxable + vatAmount);
 
     let paid = 0;
@@ -757,7 +771,7 @@
     const balance = Math.max(0, roundDec(total - paid));
     const paymentStatus = (total <= 0 || balance <= 0.0001) ? "paid" : (paid > 0 ? "partial" : "unpaid");
 
-    return { lines, garments, weightKg, subtotal, discountAmount, vatAmount, total, paid, balance, paymentStatus };
+    return { lines, garments, weightKg, subtotal, discountAmount, vatAmount, taxRate, total, paid, balance, paymentStatus };
   }
 
   // ===================== CASHIER ERROR RECOVERY (VOID / EDIT / UNDO) =====================
@@ -769,7 +783,7 @@
     return new Set((state.orders || []).filter(o => o && o.voided).map(o => o.id));
   }
 
-  function computeOrderTotalsFromItems(items, discountVal) {
+  function computeOrderTotalsFromItems(items, discountVal, applyTax, customTaxRate) {
     let subtotal = 0;
     let garments = 0;
     const lines = [];
@@ -785,9 +799,11 @@
     });
     const discountAmount = Math.min(subtotal, Math.max(0, roundDec(discountVal)));
     const taxable = Math.max(0, roundDec(subtotal - discountAmount));
-    const vatAmount = state.shop.vatEnabled ? roundDec(taxable * (Number(state.shop.vatRate) || 0) / 100) : 0;
+    const defaultRate = (Number(state.shop.vatRate) > 0) ? Number(state.shop.vatRate) : 12.0;
+    const taxRate = (Number(customTaxRate) > 0) ? Number(customTaxRate) : defaultRate;
+    const vatAmount = applyTax ? roundDec(taxable * taxRate / 100) : 0;
     const total = roundDec(taxable + vatAmount);
-    return { lines, garments, subtotal, discountAmount, vatAmount, total };
+    return { lines, garments, subtotal, discountAmount, vatAmount, taxRate, total };
   }
 
   function stageLabel(code) {
@@ -1192,7 +1208,8 @@
       address: (state.shop.address || "").trim(),
       contactPhone: (state.shop.contactPhone || state.shop.phone || "").split("#")[0].trim(),
       vatReg: (state.shop.vatReg || "").trim(),
-      vatRate: Number(state.shop.vatRate) || 0,
+      vatEnabled: Boolean(state.shop.vatEnabled),
+      vatRate: (Number(state.shop.vatRate) > 0) ? Number(state.shop.vatRate) : 12.0,
       catalog: state.catalog || []
     };
     const base = getActiveApiBase();
@@ -1210,6 +1227,7 @@
             address: profilePayload.address,
             contact_phone: profilePayload.contactPhone,
             vat_reg: profilePayload.vatReg,
+            vat_enabled: profilePayload.vatEnabled,
             vat_rate: profilePayload.vatRate,
             catalog: profilePayload.catalog
           })
@@ -1296,6 +1314,7 @@
       state.syncQueue = [];
     }
     ui.cart = [];
+    ui.applyTax = Boolean(state.shop.vatEnabled);
     document.title = state.shop.name;
     if (targetTabAfter) ui.tab = targetTabAfter;
     render();
@@ -1354,6 +1373,7 @@
             authToken: data.token || prevToken,
             apiBaseUrl: base
           });
+          ui.applyTax = Boolean(state.shop.vatEnabled);
           if (switchedCatalog) {
             state.catalog = switchedCatalog;
           }
@@ -1644,6 +1664,11 @@
             }
             if (typeof pull.shop.vatReg === "string" && pull.shop.vatReg !== (state.shop.vatReg || "")) {
               state.shop.vatReg = pull.shop.vatReg;
+              changed = true;
+            }
+            if (typeof pull.shop.vatEnabled === "boolean" && pull.shop.vatEnabled !== Boolean(state.shop.vatEnabled)) {
+              state.shop.vatEnabled = pull.shop.vatEnabled;
+              if (ui.cart.length === 0) ui.applyTax = Boolean(state.shop.vatEnabled);
               changed = true;
             }
             if (pull.shop.vatRate != null && Number(pull.shop.vatRate) !== Number(state.shop.vatRate)) {
@@ -2164,8 +2189,8 @@
     if (Number(order.discountAmount) > 0) {
       pushLine(escPosTwoCol("Discount:", "-" + fmtEscPosMoney(order.discountAmount), cols));
     }
-    if (Number(order.vatAmount) > 0 || state.shop.vatEnabled) {
-      pushLine(escPosTwoCol("VAT:", fmtEscPosMoney(order.vatAmount), cols));
+    if (Number(order.vatAmount) > 0) {
+      pushLine(escPosTwoCol("VAT" + (order.vatRate ? " (" + order.vatRate + "%)" : "") + ":", fmtEscPosMoney(order.vatAmount), cols));
     }
 
     pushRaw([0x1B, 0x45, 0x01]); // Bold ON
@@ -3140,7 +3165,10 @@
           '<div style="border-top:1px solid var(--slate-200);margin-top:12px;padding-top:10px;font-size:14px">' +
             '<div class="row-between"><span>Subtotal</span><span>' + fmtMoney(calc.subtotal) + '</span></div>' +
             (calc.discountAmount > 0 ? '<div class="row-between" style="color:var(--rose)"><span>Discount</span><span>-' + fmtMoney(calc.discountAmount) + '</span></div>' : '') +
-            (state.shop.vatEnabled ? '<div class="row-between"><span>VAT (' + state.shop.vatRate + '%)</span><span>' + fmtMoney(calc.vatAmount) + '</span></div>' : '') +
+            '<label style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:7px 0;padding:7px 10px;border-radius:10px;border:1px dashed ' + (ui.applyTax ? 'var(--sky)' : 'var(--slate-300)') + ';background:' + (ui.applyTax ? 'var(--sky-light)' : 'var(--slate-50)') + ';cursor:pointer;font-size:13px">' +
+              '<span style="display:flex;align-items:center;gap:7px;font-weight:700"><input type="checkbox" id="pos-apply-tax" ' + (ui.applyTax ? 'checked' : '') + ' style="width:17px;height:17px;accent-color:var(--sky)"> Add ' + calc.taxRate + '% Tax / VAT (Optional)</span>' +
+              '<span style="font-weight:700;color:' + (ui.applyTax ? 'var(--sky-dark)' : 'var(--slate-500)') + '">' + (ui.applyTax ? ('+' + fmtMoney(calc.vatAmount)) : fmtMoney(0)) + '</span>' +
+            '</label>' +
             '<div class="row-between" style="font-size:19px;font-weight:800;margin:6px 0"><span>TOTAL</span><span>' + fmtMoney(calc.total) + '</span></div>' +
             '<div class="row-between"><span>Paid</span><span>' + fmtMoney(calc.paid) + '</span></div>' +
             '<div class="row-between" style="font-weight:800;color:' + (calc.balance > 0 ? 'var(--rose)' : 'var(--green)') + '"><span>Balance Due</span><span>' + fmtMoney(calc.balance) + '</span></div>' +
@@ -3872,7 +3900,7 @@
           '</div>' +
         '</div>' +
         '<div class="row">' +
-          '<div class="field" style="flex:1"><label>VAT Rate (%)</label><input class="input" id="set-vat" type="number" step="0.5" value="' + state.shop.vatRate + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
+          '<div class="field" style="flex:1"><label>Optional Tax / VAT Rate (%)</label><input class="input" id="set-vat" type="number" step="0.5" value="' + ((Number(state.shop.vatRate) > 0) ? state.shop.vatRate : 12) + '" ' + (!isOwner ? 'disabled' : '') + '></div>' +
           '<div class="field" style="flex:1"><label>Receipt Paper</label>' +
             '<select class="input" id="set-paper" ' + (!isOwner ? 'disabled' : '') + '>' +
               '<option value="58" ' + (state.shop.paperWidth === 58 ? 'selected' : '') + '>58 mm Thermal</option>' +
@@ -3880,6 +3908,10 @@
             '</select>' +
           '</div>' +
         '</div>' +
+        '<label style="display:flex;align-items:center;gap:8px;margin:2px 0 10px;padding:9px 11px;border-radius:10px;background:var(--slate-50);border:1px solid var(--slate-200);font-size:12px;cursor:' + (isOwner ? 'pointer' : 'default') + '">' +
+          '<input type="checkbox" id="set-vat-enabled" ' + (state.shop.vatEnabled ? 'checked' : '') + ' ' + (!isOwner ? 'disabled' : '') + ' style="width:17px;height:17px;accent-color:var(--sky)">' +
+          '<span><b>Auto-check Tax / VAT on every new bill</b> <span style="color:var(--slate-500)">(Keep unchecked so ' + ((Number(state.shop.vatRate) > 0) ? state.shop.vatRate : 12) + '% tax stays optional per order in New Billing)</span></span>' +
+        '</label>' +
         (!JB_BUILD_CONFIG.productionSaasMode
           ? '<div class="field"><label>Cloud Backend Sync API URL</label><input class="input" id="set-api-url" placeholder="https://your-app.onrender.com/api/v1" value="' + escapeHtml(state.shop.apiBaseUrl) + '" ' + (!isOwner ? 'disabled' : '') + '></div>'
           : '<input type="hidden" id="set-api-url" value="' + escapeHtml(JB_BUILD_CONFIG.lockedCloudApiUrl) + '">') +
@@ -4040,7 +4072,7 @@
     const d = ui.editOrderDraft;
     const ord = (state.orders || []).find(o => o.id === d.orderId);
     if (!ord) return "";
-    const calc = computeOrderTotalsFromItems(d.items, d.discountVal);
+    const calc = computeOrderTotalsFromItems(d.items, d.discountVal, d.applyTax, d.taxRate);
     const paid = Number(ord.amountPaid) || 0;
     const newBal = Math.max(0, roundDec(calc.total - paid));
     const refund = Math.max(0, roundDec(paid - calc.total));
@@ -4080,6 +4112,10 @@
             '<div class="field" style="flex:1;min-width:120px"><label>Discount (₱)</label><input class="input" type="number" min="0" step="0.5" id="edit-discount" value="' + (Number(d.discountVal) || 0) + '"></div>' +
             '<div class="field" style="flex:1;min-width:140px"><label>Ready Date</label><input class="input" type="date" id="edit-ready-date" value="' + escapeHtml(d.expectedDate) + '"></div>' +
           '</div>' +
+          '<label style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 8px;padding:8px 10px;border-radius:10px;border:1px dashed ' + (d.applyTax ? 'var(--sky)' : 'var(--slate-300)') + ';background:' + (d.applyTax ? 'var(--sky-light)' : 'var(--slate-50)') + ';cursor:pointer;font-size:13px">' +
+            '<span style="display:flex;align-items:center;gap:7px;font-weight:700"><input type="checkbox" id="edit-apply-tax" ' + (d.applyTax ? 'checked' : '') + ' style="width:17px;height:17px;accent-color:var(--sky)"> Add ' + calc.taxRate + '% Tax / VAT (Optional)</span>' +
+            '<span style="font-weight:700;color:' + (d.applyTax ? 'var(--sky-dark)' : 'var(--slate-500)') + '">' + (d.applyTax ? ('+' + fmtMoney(calc.vatAmount)) : fmtMoney(0)) + '</span>' +
+          '</label>' +
           '<div class="field"><label>Notes</label><input class="input" id="edit-notes" value="' + escapeHtml(d.notes) + '"></div>' +
           '<div class="field"><label>Reason for Edit (saved in audit history)</label><input class="input" id="edit-reason" placeholder="e.g. Wrong weight entered (55kg instead of 5.5kg)" value="' + escapeHtml(d.reason) + '"></div>' +
           '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:10px;font-size:13px">' +
@@ -4150,7 +4186,7 @@
             '<hr style="border:none;border-top:1px dashed #000">' +
             '<div class="row-between"><span>Subtotal:</span><span>' + fmtMoney(order.subtotal) + '</span></div>' +
             (order.discountAmount > 0 ? '<div class="row-between"><span>Discount:</span><span>-' + fmtMoney(order.discountAmount) + '</span></div>' : '') +
-            '<div class="row-between"><span>VAT:</span><span>' + fmtMoney(order.vatAmount) + '</span></div>' +
+            (Number(order.vatAmount) > 0 ? '<div class="row-between"><span>VAT' + (order.vatRate ? ' (' + order.vatRate + '%)' : '') + ':</span><span>' + fmtMoney(order.vatAmount) + '</span></div>' : '') +
             '<div class="row-between" style="font-weight:800;font-size:14px"><span>TOTAL:</span><span>' + fmtMoney(order.totalAmount) + '</span></div>' +
             '<div class="row-between"><span>Paid:</span><span>' + fmtMoney(order.amountPaid) + '</span></div>' +
             (order.paymentMethod && order.paymentMethod !== "unpaid" && Number(order.amountPaid) > 0 ? '<div class="row-between"><span>Method:</span><span>' + escapeHtml(formatPayMethodLabel(order.paymentMethod)) + '</span></div>' : '') +
@@ -4720,7 +4756,10 @@
     });
 
     const clearCartBtn = document.getElementById("pos-clear-cart");
-    if (clearCartBtn) clearCartBtn.onclick = () => { ui.cart = []; render(); };
+    if (clearCartBtn) clearCartBtn.onclick = () => { ui.cart = []; ui.applyTax = Boolean(state.shop.vatEnabled); render(); };
+
+    const applyTaxChk = document.getElementById("pos-apply-tax");
+    if (applyTaxChk) applyTaxChk.onchange = () => { ui.applyTax = Boolean(applyTaxChk.checked); render(); };
 
     const discInp = document.getElementById("pos-discount");
     if (discInp) discInp.oninput = () => { ui.discountVal = Number(discInp.value) || 0; render(); };
@@ -4770,6 +4809,7 @@
         subtotal: calc.subtotal,
         discountAmount: calc.discountAmount,
         vatAmount: calc.vatAmount,
+        vatRate: ui.applyTax ? calc.taxRate : 0,
         totalAmount: calc.total,
         amountPaid: calc.paid,
         balanceDue: calc.balance,
@@ -4803,6 +4843,7 @@
       ui.cart = [];
       ui.posFilterKg = "";
       ui.discountVal = 0;
+      ui.applyTax = Boolean(state.shop.vatEnabled);
       ui.partialPaid = 0;
       ui.notes = "";
       ui.walkInName = "";
@@ -4875,6 +4916,11 @@
         if (!canRole("void_edit") || isReadOnly()) { toast("Only the Store Owner (or staff allowed to Void / Edit) can edit orders."); return; }
         const ord = state.orders.find(o => o.id === b.getAttribute("data-edit-order"));
         if (!ord || ord.voided) return;
+        const hadTax = (Number(ord.vatAmount) || 0) > 0;
+        const origTaxable = Math.max(0, roundDec((Number(ord.subtotal) || 0) - (Number(ord.discountAmount) || 0)));
+        const inferredRate = Number(ord.vatRate) > 0
+          ? Number(ord.vatRate)
+          : ((hadTax && origTaxable > 0) ? roundDec((Number(ord.vatAmount) / origTaxable) * 100) : ((Number(state.shop.vatRate) > 0) ? Number(state.shop.vatRate) : 12.0));
         ui.editOrderDraft = {
           orderId: ord.id,
           items: (ord.items || []).map(i => ({ id: i.id, name: i.name, svc: i.svc, unit: i.unit, rate: Number(i.rate) || 0, qty: Number(i.qty) || 0 })),
@@ -4883,6 +4929,8 @@
           notes: ord.notes || "",
           expectedDate: String(ord.expectedDate || "").slice(0, 10),
           discountVal: Number(ord.discountAmount) || 0,
+          applyTax: hadTax,
+          taxRate: inferredRate > 0 ? inferredRate : 12.0,
           reason: ""
         };
         ui.activeReceiptOrder = null;
@@ -4901,6 +4949,8 @@
       if (dateEl) dateEl.onchange = () => { d.expectedDate = dateEl.value; };
       const discEl = document.getElementById("edit-discount");
       if (discEl) discEl.onchange = () => { d.discountVal = Math.max(0, Number(discEl.value) || 0); render(); };
+      const editTaxEl = document.getElementById("edit-apply-tax");
+      if (editTaxEl) editTaxEl.onchange = () => { d.applyTax = Boolean(editTaxEl.checked); render(); };
       document.querySelectorAll("[data-edit-qty]").forEach(inp => {
         inp.onchange = () => { const i = Number(inp.getAttribute("data-edit-qty")); if (d.items[i]) { d.items[i].qty = Math.max(0, Number(inp.value) || 0); render(); } };
       });
@@ -4932,7 +4982,7 @@
       if (saveEdit) saveEdit.onclick = () => {
         const ord = state.orders.find(o => o.id === d.orderId);
         if (!ord || ord.voided) { ui.editOrderDraft = null; render(); return; }
-        const calc = computeOrderTotalsFromItems(d.items, d.discountVal);
+        const calc = computeOrderTotalsFromItems(d.items, d.discountVal, d.applyTax, d.taxRate);
         if (calc.lines.length === 0) { toast("An order needs at least 1 item. Use 🚫 Void to cancel the order instead."); return; }
         const newName = (d.customerName || "").trim() || "Walk-in Customer";
         const newMob = (d.customerMobile || "").trim();
@@ -4940,6 +4990,7 @@
         const changes = [];
         const oldTotal = Number(ord.totalAmount) || 0;
         if (Math.abs(oldTotal - calc.total) > 0.004) changes.push("Total " + fmtSmsMoney(oldTotal) + " -> " + fmtSmsMoney(calc.total));
+        if (((Number(ord.vatAmount) || 0) > 0) !== Boolean(d.applyTax)) changes.push("Tax/VAT " + (d.applyTax ? ("added (" + calc.taxRate + "%)") : "removed"));
         const oldSig = JSON.stringify((ord.items || []).map(i => [i.name, Number(i.qty), Number(i.rate)]));
         const newSig = JSON.stringify(calc.lines.map(i => [i.name, i.qty, i.rate]));
         if (oldSig !== newSig) changes.push("Items updated (" + calc.lines.length + " line" + (calc.lines.length === 1 ? "" : "s") + ")");
@@ -4959,6 +5010,7 @@
           subtotal: calc.subtotal,
           discountAmount: calc.discountAmount,
           vatAmount: calc.vatAmount,
+          vatRate: d.applyTax ? calc.taxRate : 0,
           totalAmount: calc.total,
           balanceDue: bal,
           paymentStatus: bal <= 0.0001 ? "paid" : (paid > 0 ? "partial" : "unpaid"),
@@ -5207,7 +5259,11 @@
       if (vrInp) state.shop.vatReg = vrInp.value.trim();
       state.shop.currency = "PHP";
       state.shop.decimals = 2;
-      state.shop.vatRate = Number(document.getElementById("set-vat").value) || 0;
+      const vatEnChk = document.getElementById("set-vat-enabled");
+      state.shop.vatEnabled = Boolean(vatEnChk && vatEnChk.checked);
+      const enteredVat = Number(document.getElementById("set-vat").value);
+      state.shop.vatRate = enteredVat > 0 ? enteredVat : 12.0;
+      if (ui.cart.length === 0) ui.applyTax = Boolean(state.shop.vatEnabled);
       state.shop.paperWidth = Number(document.getElementById("set-paper").value) || 58;
       state.shop.apiBaseUrl = document.getElementById("set-api-url").value.trim();
       syncShopProfileAndCatalog();

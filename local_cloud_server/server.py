@@ -319,6 +319,7 @@ def init_db() -> None:
             next_seq INTEGER NOT NULL DEFAULT 1001,
             currency TEXT NOT NULL DEFAULT 'PHP',
             decimals INTEGER NOT NULL DEFAULT 2,
+            vat_enabled INTEGER NOT NULL DEFAULT 0,
             vat_rate REAL NOT NULL DEFAULT 12.0,
             is_active INTEGER NOT NULL DEFAULT 1,
             plan_code TEXT NOT NULL DEFAULT 'starter',
@@ -492,6 +493,7 @@ def init_db() -> None:
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS address TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS contact_phone TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS vat_reg TEXT")
+            db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS vat_enabled INTEGER NOT NULL DEFAULT 0")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS catalog_json TEXT")
             db.execute("ALTER TABLE shop_users ADD COLUMN IF NOT EXISTS permissions_json TEXT")
             db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS voided INTEGER NOT NULL DEFAULT 0")
@@ -520,6 +522,8 @@ def init_db() -> None:
                 db.execute("ALTER TABLE shops ADD COLUMN contact_phone TEXT")
             if "vat_reg" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN vat_reg TEXT")
+            if "vat_enabled" not in cols:
+                db.execute("ALTER TABLE shops ADD COLUMN vat_enabled INTEGER NOT NULL DEFAULT 0")
             if "catalog_json" not in cols:
                 db.execute("ALTER TABLE shops ADD COLUMN catalog_json TEXT")
             u_cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shop_users)")}
@@ -1083,6 +1087,7 @@ def serialize_shop_payload(shop: dict[str, Any], max_staff: int | None = None) -
         "nextSeq": shop["next_seq"],
         "currency": "PHP",
         "decimals": 2,
+        "vatEnabled": bool(shop.get("vat_enabled") or 0),
         "vatRate": shop["vat_rate"],
         "subscriptionPlan": "14-Day Trial" if shop["plan_code"] == "trial" else shop["plan_code"].capitalize(),
         "subscriptionStatus": shop["subscription_status"],
@@ -2329,6 +2334,7 @@ def handle_http_request(
                 new_addr = str(body["address"]).strip()[:220] if "address" in body and body["address"] is not None else (shop.get("address") or "")
                 new_cphone = str(body["contact_phone"]).strip()[:40] if "contact_phone" in body and body["contact_phone"] is not None else (shop.get("contact_phone") or clean_display_phone(shop["phone"]))
                 new_vat_reg = str(body["vat_reg"]).strip()[:60] if "vat_reg" in body and body["vat_reg"] is not None else (shop.get("vat_reg") or "")
+                new_vat_enabled = (1 if bool(body["vat_enabled"]) else 0) if "vat_enabled" in body and body["vat_enabled"] is not None else int(bool(shop.get("vat_enabled") or 0))
                 try:
                     new_vat_rate = max(0.0, float(body["vat_rate"])) if "vat_rate" in body and body["vat_rate"] is not None else float(shop.get("vat_rate") or 0.0)
                 except Exception:
@@ -2339,8 +2345,8 @@ def handle_http_request(
                     if sanitized_cat is not None:
                         cat_json_val = json.dumps(sanitized_cat)
                 db.execute(
-                    "UPDATE shops SET address = ?, contact_phone = ?, vat_reg = ?, vat_rate = ?, catalog_json = ? WHERE id = ?",
-                    (new_addr, new_cphone, new_vat_reg, new_vat_rate, cat_json_val, shop["id"]),
+                    "UPDATE shops SET address = ?, contact_phone = ?, vat_reg = ?, vat_enabled = ?, vat_rate = ?, catalog_json = ? WHERE id = ?",
+                    (new_addr, new_cphone, new_vat_reg, new_vat_enabled, new_vat_rate, cat_json_val, shop["id"]),
                 )
                 updated_shop = db.fetchone("SELECT * FROM shops WHERE id = ?", (shop["id"],)) or shop
                 updated_shop = resolve_shop_subscription_status(db, updated_shop)
@@ -2765,6 +2771,7 @@ def handle_http_request(
                         new_addr = str(payload["address"]).strip()[:220] if "address" in payload and payload["address"] is not None else (shop.get("address") or "")
                         new_cphone = str(payload["contactPhone"]).strip()[:40] if "contactPhone" in payload and payload["contactPhone"] is not None else (shop.get("contact_phone") or clean_display_phone(shop["phone"]))
                         new_vat_reg = str(payload["vatReg"]).strip()[:60] if "vatReg" in payload and payload["vatReg"] is not None else (shop.get("vat_reg") or "")
+                        new_vat_enabled = (1 if bool(payload["vatEnabled"]) else 0) if "vatEnabled" in payload and payload["vatEnabled"] is not None else int(bool(shop.get("vat_enabled") or 0))
                         try:
                             new_vat_rate = max(0.0, float(payload["vatRate"])) if "vatRate" in payload and payload["vatRate"] is not None else float(shop.get("vat_rate") or 0.0)
                         except Exception:
@@ -2775,8 +2782,8 @@ def handle_http_request(
                             if sanitized_cat is not None:
                                 cat_json_val = json.dumps(sanitized_cat)
                         db.execute(
-                            "UPDATE shops SET address = ?, contact_phone = ?, vat_reg = ?, vat_rate = ?, catalog_json = ? WHERE id = ?",
-                            (new_addr, new_cphone, new_vat_reg, new_vat_rate, cat_json_val, shop["id"]),
+                            "UPDATE shops SET address = ?, contact_phone = ?, vat_reg = ?, vat_enabled = ?, vat_rate = ?, catalog_json = ? WHERE id = ?",
+                            (new_addr, new_cphone, new_vat_reg, new_vat_enabled, new_vat_rate, cat_json_val, shop["id"]),
                         )
                         results.append({"operation_uuid": op_uuid, "status": "applied"})
                     else:
