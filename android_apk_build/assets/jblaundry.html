@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 18 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.18" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 19 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.19" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -242,7 +242,8 @@
     customers: true,
     reports: false,
     settings: false,
-    store_switch: false
+    store_switch: false,
+    void_edit: false
   };
 
   const OWNER_PERMS = {
@@ -253,7 +254,8 @@
     customers: true,
     reports: true,
     settings: true,
-    store_switch: true
+    store_switch: true,
+    void_edit: true
   };
 
   const STAFF_PERM_ITEMS = [
@@ -263,6 +265,7 @@
     { key: "billing",      icon: "🧾", label: "New Billing / POS" },
     { key: "orders",       icon: "📦", label: "Orders & Tracking" },
     { key: "payments",     icon: "💳", label: "Collect Payments" },
+    { key: "void_edit",    icon: "🚫", label: "Void / Edit Orders" },
     { key: "customers",    icon: "👥", label: "Customers View" },
     { key: "settings",     icon: "⚙️", label: "Settings View" }
   ];
@@ -433,6 +436,10 @@
     activePaymentOrder: null,
     activeHistoryCustomer: null,
     catalogModalItem: null,
+    editOrderDraft: null,
+    voidOrderTargetId: "",
+    voidReasonText: "",
+    lastStageChange: null,
     showStoreSwitcherModal: false,
     showPrinterPickerModal: false,
     btPrintingOrder: false,
@@ -444,6 +451,12 @@
   };
 
   window.__handleAndroidBack = function() {
+    if (ui.editOrderDraft || ui.voidOrderTargetId) {
+      ui.editOrderDraft = null;
+      ui.voidOrderTargetId = "";
+      render();
+      return true;
+    }
     if (ui.showPrinterPickerModal || ui.catalogModalItem || ui.showStoreSwitcherModal || ui.activeReceiptOrder || ui.activePaymentOrder || ui.activeHistoryCustomer) {
       if (ui.showPrinterPickerModal) {
         ui.showPrinterPickerModal = false;
@@ -657,6 +670,85 @@
     const paymentStatus = (total <= 0 || balance <= 0.0001) ? "paid" : (paid > 0 ? "partial" : "unpaid");
 
     return { lines, garments, weightKg, subtotal, discountAmount, vatAmount, total, paid, balance, paymentStatus };
+  }
+
+  // ===================== CASHIER ERROR RECOVERY (VOID / EDIT / UNDO) =====================
+  function liveOrders() {
+    return (state.orders || []).filter(o => o && !o.voided);
+  }
+
+  function voidedOrderIdSet() {
+    return new Set((state.orders || []).filter(o => o && o.voided).map(o => o.id));
+  }
+
+  function computeOrderTotalsFromItems(items, discountVal) {
+    let subtotal = 0;
+    let garments = 0;
+    const lines = [];
+    (items || []).forEach(it => {
+      const isKg = it.unit === "per_kg";
+      const qty = isKg ? Math.round((Number(it.qty) || 0) * 1000) / 1000 : Math.max(0, Math.round(Number(it.qty) || 0));
+      if (!(qty > 0)) return;
+      const rate = Math.max(0, roundDec(it.rate));
+      const lt = roundDec(qty * rate);
+      subtotal = roundDec(subtotal + lt);
+      garments += isKg ? 1 : qty;
+      lines.push(Object.assign({}, it, { qty: qty, rate: rate, lineTotal: lt }));
+    });
+    const discountAmount = Math.min(subtotal, Math.max(0, roundDec(discountVal)));
+    const taxable = Math.max(0, roundDec(subtotal - discountAmount));
+    const vatAmount = state.shop.vatEnabled ? roundDec(taxable * (Number(state.shop.vatRate) || 0) / 100) : 0;
+    const total = roundDec(taxable + vatAmount);
+    return { lines, garments, subtotal, discountAmount, vatAmount, total };
+  }
+
+  function stageLabel(code) {
+    const s = (state.stages || []).find(x => x.code === code);
+    return s ? s.en : String(code || "");
+  }
+
+  function appendOrderLog(ord, action, summary) {
+    if (!Array.isArray(ord.editLog)) ord.editLog = [];
+    ord.editLog.push({
+      at: new Date().toISOString(),
+      by: (state.currentUser && state.currentUser.name) || "Staff",
+      action: action,
+      summary: String(summary || "").slice(0, 240)
+    });
+    if (ord.editLog.length > 30) ord.editLog = ord.editLog.slice(-30);
+  }
+
+  function revertOrderStage(ord, toCode) {
+    const fromCode = ord.stage;
+    ord.stage = toCode;
+    appendOrderLog(ord, "stage_back", "Stage moved back: " + stageLabel(fromCode) + " -> " + stageLabel(toCode));
+    enqueueSync("status_update", ord.id, "update_status", { to_stage_code: toCode, undo: true });
+    persist();
+  }
+
+  let __undoBarTimer = null;
+  function scheduleUndoBarExpiry() {
+    if (__undoBarTimer) clearTimeout(__undoBarTimer);
+    __undoBarTimer = setTimeout(function() {
+      if (ui.lastStageChange && Date.now() >= ui.lastStageChange.until - 50) {
+        ui.lastStageChange = null;
+        const tag = document.activeElement ? document.activeElement.tagName : "";
+        if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") render();
+      }
+    }, 10100);
+  }
+
+  function renderUndoStageBar() {
+    const lc = ui.lastStageChange;
+    if (!lc || Date.now() > lc.until) return "";
+    const ord = (state.orders || []).find(o => o.id === lc.orderId);
+    if (!ord) return "";
+    return (
+      '<div style="position:fixed;left:12px;right:12px;bottom:86px;z-index:90;max-width:560px;margin:0 auto;background:#0F172A;color:#fff;border-radius:14px;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 12px 30px rgba(15,23,42,0.35)">' +
+        '<span style="font-size:13px;font-weight:700">' + escapeHtml(ord.orderNumber) + ' moved to <b>' + escapeHtml(stageLabel(lc.to)) + '</b></span>' +
+        '<button type="button" id="btn-undo-last-stage" style="background:#FACC15;color:#0F172A;border:none;border-radius:10px;padding:9px 16px;font-weight:800;font-size:13px;cursor:pointer;white-space:nowrap">↩ UNDO</button>' +
+      '</div>'
+    );
   }
 
   function getOrderTrackingUrl(order) {
@@ -1468,8 +1560,9 @@
         }
 
         if (state.syncQueue.length === 0 && Array.isArray(pull.orders)) {
-          const prevSig = JSON.stringify(state.orders.map(o => [o.id, o.stage, o.amountPaid, o.paymentStatus]));
-          const nextSig = JSON.stringify(pull.orders.map(o => [o.id, o.stage, o.amountPaid, o.paymentStatus]));
+          const sigOf = o => [o.id, o.stage, o.amountPaid, o.paymentStatus, o.totalAmount, !!o.voided, (o.editLog || []).length, o.customerName];
+          const prevSig = JSON.stringify(state.orders.map(sigOf));
+          const nextSig = JSON.stringify(pull.orders.map(sigOf));
           if (prevSig !== nextSig) {
             state.orders = pull.orders;
             changed = true;
@@ -1877,6 +1970,13 @@
       pushLine("TIN/VAT: " + vatReg);
     }
     pushLine(divider);
+
+    if (order.voided) {
+      pushRaw([0x1B, 0x45, 0x01]);
+      pushLine("*** VOIDED / CANCELLED ***");
+      pushRaw([0x1B, 0x45, 0x00]);
+      pushLine(divider);
+    }
 
     // 3. Order & Customer Metadata (Left aligned)
     pushRaw([0x1B, 0x61, 0x00]); // Left align
@@ -2462,6 +2562,9 @@
       (ui.activeReceiptOrder ? renderReceiptModal(ui.activeReceiptOrder) : '') +
       (ui.activePaymentOrder ? renderPaymentModal(ui.activePaymentOrder) : '') +
       (ui.activeHistoryCustomer ? renderCustomerHistoryModal(ui.activeHistoryCustomer) : '') +
+      (ui.editOrderDraft ? renderEditOrderModal() : '') +
+      (ui.voidOrderTargetId ? renderVoidOrderModal() : '') +
+      renderUndoStageBar() +
       (ui.showPrinterPickerModal ? renderBluetoothPrinterModal() : '') +
       (ui.pendingAppUpdate ? renderUpdateModal(ui.pendingAppUpdate) : '');
 
@@ -2562,10 +2665,10 @@
           subscriptionPlan: state.shop.subscriptionPlan,
           subscriptionStatus: state.shop.subscriptionStatus,
           today_orders: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).length,
-          today_sales: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
-          month_sales: state.orders.reduce((s, o) => s + o.totalAmount, 0),
+          today_sales: liveOrders().filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
+          month_sales: liveOrders().reduce((s, o) => s + o.totalAmount, 0),
           total_orders: state.orders.length,
-          total_sales: state.orders.reduce((s, o) => s + o.totalAmount, 0),
+          total_sales: liveOrders().reduce((s, o) => s + o.totalAmount, 0),
           collected_amount: state.orders.reduce((s, o) => s + o.amountPaid, 0),
           outstanding_balance: state.orders.reduce((s, o) => s + o.balanceDue, 0),
           pending_count: state.orders.filter(o => o.stage === "received").length,
@@ -2658,7 +2761,7 @@
           appLabel: state.shop.name,
           isBranch: false,
           prefix: state.shop.prefix || "JB",
-          today_sales: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
+          today_sales: liveOrders().filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
           today_orders: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).length,
           ready_count: state.orders.filter(o => o.stage === "ready").length
         }];
@@ -2699,13 +2802,14 @@
 
   function renderDashboard() {
     const todayStr = new Date().toISOString().slice(0, 10);
-    const todayOrders = state.orders.filter(o => o.orderedAt.slice(0, 10) === todayStr);
+    const liveList = liveOrders();
+    const todayOrders = liveList.filter(o => o.orderedAt.slice(0, 10) === todayStr);
     const todaySales = todayOrders.reduce((s, o) => s + o.totalAmount, 0);
-    const pending = state.orders.filter(o => o.stage === "received").length;
-    const processing = state.orders.filter(o => ["processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
-    const ready = state.orders.filter(o => o.stage === "ready").length;
-    const delivered = state.orders.filter(o => o.stage === "delivered").length;
-    const outstanding = state.orders.reduce((s, o) => s + o.balanceDue, 0);
+    const pending = liveList.filter(o => o.stage === "received").length;
+    const processing = liveList.filter(o => ["processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
+    const ready = liveList.filter(o => o.stage === "ready").length;
+    const delivered = liveList.filter(o => o.stage === "delivered").length;
+    const outstanding = liveList.reduce((s, o) => s + o.balanceDue, 0);
 
     return (
       renderMultiStoreBar() +
@@ -2867,8 +2971,14 @@
 
   function renderOrders() {
     const q = ui.orderSearch.trim().toLowerCase();
+    const voidedCount = state.orders.filter(o => o.voided).length;
+    const canFix = canRole("void_edit") && !isReadOnly();
     const list = state.orders.filter(o => {
-      if (ui.stageFilter && o.stage !== ui.stageFilter) return false;
+      if (ui.stageFilter === "voided") {
+        if (!o.voided) return false;
+      } else if (ui.stageFilter && (o.stage !== ui.stageFilter || o.voided)) {
+        return false;
+      }
       if (!q) return true;
       return o.orderNumber.toLowerCase().includes(q) ||
         o.invoiceNumber.toLowerCase().includes(q) ||
@@ -2886,14 +2996,36 @@
               escapeHtml(s.en) +
             '</button>'
           ).join("") +
+          (voidedCount > 0 ? '<button class="chip ' + (ui.stageFilter === "voided" ? 'active' : '') + '" data-stage-filter="voided" style="color:#BE123C">🚫 Voided (' + voidedCount + ')</button>' : '') +
         '</div>' +
       '</div>' +
       (list.length === 0
         ? '<div class="card" style="text-align:center;color:var(--slate-500);padding:28px">No matching laundry orders yet.</div>'
         : list.map(o => {
+            if (o.voided) {
+              return (
+                '<div class="card" style="border:1.5px dashed #FDA4AF;background:#FFF1F2">' +
+                  '<div class="row-between">' +
+                    '<div style="font-size:18px;font-weight:800;text-decoration:line-through;color:#9F1239">' + escapeHtml(o.orderNumber) + '</div>' +
+                    '<span class="stage-badge" style="background:#E11D48">🚫 VOIDED</span>' +
+                  '</div>' +
+                  '<div style="margin-top:6px;font-weight:700;color:#475569">' + escapeHtml(o.customerName) + (o.customerMobile ? ' · ' + escapeHtml(o.customerMobile) : '') + ' · <span style="text-decoration:line-through">' + fmtMoney(o.totalAmount) + '</span></div>' +
+                  '<div style="font-size:12px;color:#9F1239;margin-top:4px">Reason: <b>' + escapeHtml(o.voidReason || "Not specified") + '</b></div>' +
+                  '<div style="font-size:11px;color:var(--slate-500);margin-top:2px">Voided by ' + escapeHtml(o.voidedBy || "Staff") + (o.voidedAt ? ' · ' + escapeHtml(String(o.voidedAt).slice(0, 16).replace("T", " ")) : '') + '</div>' +
+                  (Number(o.amountPaid) > 0 ? '<div style="font-size:12px;font-weight:800;color:#B45309;margin-top:4px">Refund to customer: ' + fmtMoney(o.amountPaid) + ' (excluded from collections)</div>' : '') +
+                  '<div class="chips" style="margin-top:10px">' +
+                    '<button class="btn btn-outline btn-sm" data-view-receipt="' + o.id + '">🧾 View Receipt</button>' +
+                    (canFix ? '<button class="btn btn-outline btn-sm" data-restore-order="' + o.id + '">♻️ Restore Order</button>' : '') +
+                  '</div>' +
+                '</div>'
+              );
+            }
             const stIdx = state.stages.findIndex(s => s.code === o.stage);
             const curStage = state.stages[stIdx] || state.stages[0];
             const nextStage = (stIdx >= 0 && stIdx + 1 < state.stages.length) ? state.stages[stIdx + 1] : null;
+            const prevStage = stIdx > 0 ? state.stages[stIdx - 1] : null;
+            const editCount = (o.editLog || []).filter(e => e.action === "edit").length;
+            const overpaid = roundDec((Number(o.amountPaid) || 0) - (Number(o.totalAmount) || 0));
             return (
               '<div class="card">' +
                 '<div class="row-between">' +
@@ -2907,6 +3039,8 @@
                 '<div style="font-size:13px;margin-top:6px">' +
                   'Items: <b>' + o.garments + '</b> · Total: <b>' + fmtMoney(o.totalAmount) + '</b> · Balance: <b style="color:' + (o.balanceDue > 0 ? 'var(--rose)' : 'var(--green)') + '">' + fmtMoney(o.balanceDue) + ' (' + o.paymentStatus.toUpperCase() + ')</b>' +
                 '</div>' +
+                (editCount > 0 ? '<div style="font-size:11px;font-weight:800;color:#7C3AED;margin-top:4px">✏️ Edited ' + editCount + 'x · last by ' + escapeHtml((o.editLog.filter(e => e.action === "edit").slice(-1)[0] || {}).by || "Staff") + '</div>' : '') +
+                (overpaid > 0.004 ? '<div style="font-size:12px;font-weight:800;color:#B45309;margin-top:4px">⚠️ Overpaid — return change / refund ' + fmtMoney(overpaid) + ' to customer</div>' : '') +
                 '<div class="chips" style="margin-top:10px">' +
                   (nextStage && !isReadOnly()
                     ? '<button class="btn btn-primary btn-sm" style="background:' + nextStage.color + '" data-advance-order="' + o.id + '">➔ Move to ' + escapeHtml(nextStage.en) + '</button>'
@@ -2918,6 +3052,13 @@
                   '<button class="btn btn-outline btn-sm" data-sms-ready="' + o.id + '">📩 SMS Notify</button>' +
                   (o.customerMobile
                     ? '<button class="btn btn-outline btn-sm" data-wa-ready="' + o.id + '">💬 WhatsApp</button>'
+                    : '') +
+                  (prevStage && !isReadOnly()
+                    ? '<button class="btn btn-outline btn-sm" data-undo-stage="' + o.id + '">↩ Back to ' + escapeHtml(prevStage.en) + '</button>'
+                    : '') +
+                  (canFix
+                    ? '<button class="btn btn-outline btn-sm" data-edit-order="' + o.id + '">✏️ Edit Order</button>' +
+                      '<button class="btn btn-rose btn-sm" data-void-order="' + o.id + '">🚫 Void</button>'
                     : '') +
                 '</div>' +
               '</div>'
@@ -2950,13 +3091,13 @@
       '</div>' +
       list.map(c => {
         const custOrders = state.orders.filter(o => o.customerId === c.id || o.customerMobile === c.mobile);
-        const due = custOrders.reduce((s, o) => s + o.balanceDue, 0);
+        const due = custOrders.filter(o => !o.voided).reduce((s, o) => s + o.balanceDue, 0);
         return (
           '<div class="card row-between">' +
             '<div>' +
               '<div style="font-weight:800;font-size:16px">' + escapeHtml(c.name) + '</div>' +
               '<div style="font-size:13px;color:var(--slate-500)">' + escapeHtml(c.mobile) + (c.address ? ' · ' + escapeHtml(c.address) : '') + '</div>' +
-              '<div style="font-size:12px;margin-top:4px">Orders: <b>' + custOrders.length + '</b> · Pending: <b style="color:' + (due > 0 ? 'var(--rose)' : 'var(--green)') + '">' + fmtMoney(due) + '</b></div>' +
+              '<div style="font-size:12px;margin-top:4px">Orders: <b>' + custOrders.filter(o => !o.voided).length + '</b> · Pending: <b style="color:' + (due > 0 ? 'var(--rose)' : 'var(--green)') + '">' + fmtMoney(due) + '</b></div>' +
             '</div>' +
             '<button class="btn btn-outline btn-sm" data-cust-history="' + c.id + '">Invoices (' + custOrders.length + ')</button>' +
           '</div>'
@@ -2968,17 +3109,22 @@
   function renderReports() {
     const today = new Date().toISOString().slice(0, 10);
     const month = today.slice(0, 7);
-    const dailySales = state.orders.filter(o => o.orderedAt.slice(0, 10) === today).reduce((s, o) => s + o.totalAmount, 0);
-    const monthlySales = state.orders.filter(o => o.orderedAt.slice(0, 7) === month).reduce((s, o) => s + o.totalAmount, 0);
-    const pending = state.orders.filter(o => ["received", "processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
-    const ready = state.orders.filter(o => o.stage === "ready").length;
-    const delivered = state.orders.filter(o => o.stage === "delivered").length;
-    const cashCol = state.payments.filter(p => p.type === "payment" && p.method === "cash").reduce((s, p) => s + p.amount, 0);
-    const cardCol = state.payments.filter(p => p.type === "payment" && p.method === "card").reduce((s, p) => s + p.amount, 0);
-    const outstanding = state.orders.reduce((s, o) => s + o.balanceDue, 0);
+    const liveList = liveOrders();
+    const voidedIds = voidedOrderIdSet();
+    const voidedList = state.orders.filter(o => o.voided);
+    const voidedAmt = voidedList.reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
+    const livePayments = state.payments.filter(p => !voidedIds.has(p.orderId));
+    const dailySales = liveList.filter(o => o.orderedAt.slice(0, 10) === today).reduce((s, o) => s + o.totalAmount, 0);
+    const monthlySales = liveList.filter(o => o.orderedAt.slice(0, 7) === month).reduce((s, o) => s + o.totalAmount, 0);
+    const pending = liveList.filter(o => ["received", "processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
+    const ready = liveList.filter(o => o.stage === "ready").length;
+    const delivered = liveList.filter(o => o.stage === "delivered").length;
+    const cashCol = livePayments.filter(p => p.type === "payment" && p.method === "cash").reduce((s, p) => s + p.amount, 0);
+    const cardCol = livePayments.filter(p => p.type === "payment" && p.method === "card").reduce((s, p) => s + p.amount, 0);
+    const outstanding = liveList.reduce((s, o) => s + o.balanceDue, 0);
 
     const svcMap = {};
-    state.orders.forEach(o => {
+    liveList.forEach(o => {
       o.items.forEach(i => {
         const k = i.name + " (" + i.svc + ")";
         svcMap[k] = (svcMap[k] || 0) + i.lineTotal;
@@ -2997,13 +3143,14 @@
       '<div class="grid-kpi">' +
         kpiHtml("1. Daily Sales", fmtMoney(dailySales), "#16A34A") +
         kpiHtml("2. Monthly Sales", fmtMoney(monthlySales), "#0284C7") +
-        kpiHtml("3. Total Orders", state.orders.length, "#0284C7") +
+        kpiHtml("3. Total Orders", liveList.length, "#0284C7") +
         kpiHtml("4. Pending Orders", pending, "#D97706") +
         kpiHtml("5. Ready Orders", ready, "#16A34A") +
         kpiHtml("6. Delivered Orders", delivered, "#475569") +
         kpiHtml("7. Cash Collections", fmtMoney(cashCol), "#16A34A") +
         kpiHtml("8. Card Collections", fmtMoney(cardCol), "#7C3AED") +
         kpiHtml("9. Outstanding Balance", fmtMoney(outstanding), "#E11D48") +
+        kpiHtml("🚫 Voided Orders", voidedList.length + " · " + fmtMoney(voidedAmt), "#BE123C") +
       '</div>' +
       '<div class="card">' +
         '<strong>10. Most Frequently Used Services</strong>' +
@@ -3475,6 +3622,102 @@
     );
   }
 
+  function renderVoidOrderModal() {
+    const ord = (state.orders || []).find(o => o.id === ui.voidOrderTargetId);
+    if (!ord) return "";
+    const reasons = ["Wrong entry / Duplicate order", "Customer cancelled", "Wrong weight / price", "Test / Training order"];
+    return (
+      '<div class="modal-backdrop" id="modal-void-bg" style="z-index:105">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div class="row-between" style="margin-bottom:8px">' +
+            '<strong style="color:#BE123C">🚫 Void Order ' + escapeHtml(ord.orderNumber) + '</strong>' +
+            '<button type="button" class="btn btn-outline btn-sm" id="btn-void-close">✕</button>' +
+          '</div>' +
+          '<div style="font-size:13px;margin-bottom:8px"><b>' + escapeHtml(ord.customerName) + '</b> · Total <b>' + fmtMoney(ord.totalAmount) + '</b> · ' + escapeHtml(stageLabel(ord.stage)) + '</div>' +
+          '<div style="font-size:12px;color:var(--slate-500);margin-bottom:10px">Voiding removes this order from sales, reports, collections and Excel. It stays in the Orders history (🚫 Voided) for audit, and can be restored by an authorized user.</div>' +
+          (Number(ord.amountPaid) > 0 ? '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:11px;padding:9px 11px;font-size:12px;font-weight:800;margin-bottom:10px">💵 Return ' + fmtMoney(ord.amountPaid) + ' to the customer — this payment will be excluded from collections.</div>' : '') +
+          '<div style="font-size:12px;font-weight:800;margin-bottom:6px">Reason for voiding *</div>' +
+          '<div class="chips" style="margin:0 0 8px">' +
+            reasons.map(r => '<button type="button" class="chip ' + (ui.voidReasonText === r ? 'active' : '') + '" data-void-reason="' + escapeHtml(r) + '">' + escapeHtml(r) + '</button>').join("") +
+          '</div>' +
+          '<input class="input" id="void-reason-input" placeholder="Or type a reason..." value="' + escapeHtml(ui.voidReasonText) + '">' +
+          '<div class="row" style="margin-top:12px">' +
+            '<button type="button" class="btn btn-outline" id="btn-void-cancel">Keep Order</button>' +
+            '<button type="button" class="btn btn-rose" id="btn-void-confirm">🚫 Confirm Void</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderEditOrderModal() {
+    const d = ui.editOrderDraft;
+    const ord = (state.orders || []).find(o => o.id === d.orderId);
+    if (!ord) return "";
+    const calc = computeOrderTotalsFromItems(d.items, d.discountVal);
+    const paid = Number(ord.amountPaid) || 0;
+    const newBal = Math.max(0, roundDec(calc.total - paid));
+    const refund = Math.max(0, roundDec(paid - calc.total));
+    const history = (ord.editLog || []).slice(-6).reverse();
+    return (
+      '<div class="modal-backdrop" id="modal-edit-order-bg" style="z-index:105">' +
+        '<div class="modal" onclick="event.stopPropagation()">' +
+          '<div class="row-between" style="margin-bottom:8px">' +
+            '<strong>✏️ Edit Order ' + escapeHtml(ord.orderNumber) + '</strong>' +
+            '<button type="button" class="btn btn-outline btn-sm" id="btn-edit-close">✕</button>' +
+          '</div>' +
+          '<div class="row" style="flex-wrap:wrap">' +
+            '<div class="field" style="flex:1;min-width:150px"><label>Customer Name</label><input class="input" id="edit-cust-name" value="' + escapeHtml(d.customerName) + '"></div>' +
+            '<div class="field" style="flex:1;min-width:140px"><label>Mobile No.</label><input class="input" id="edit-cust-mobile" type="tel" value="' + escapeHtml(d.customerMobile) + '"></div>' +
+          '</div>' +
+          '<div style="font-size:12px;font-weight:800;margin:4px 0 6px">Items / Services (fix wrong weight, quantity or price)</div>' +
+          (d.items.length === 0 ? '<div style="font-size:12px;color:var(--slate-500);padding:8px 0">No items — add one below.</div>' : '') +
+          d.items.map((it, idx) => (
+            '<div style="border:1px solid var(--slate-200);border-radius:11px;padding:8px 10px;margin-bottom:6px">' +
+              '<div class="row-between"><b style="font-size:13px">' + escapeHtml(it.name) + '</b><button type="button" class="btn btn-rose btn-sm" data-edit-remove="' + idx + '" style="min-height:28px;padding:2px 9px;font-size:11px">✕ Remove</button></div>' +
+              '<div class="row" style="margin-top:6px;align-items:center">' +
+                '<label style="font-size:11px;color:var(--slate-500)">' + (it.unit === "per_kg" ? 'Kg' : 'Qty') + '</label>' +
+                '<input class="input" type="number" min="0" step="' + (it.unit === "per_kg" ? '0.1' : '1') + '" data-edit-qty="' + idx + '" value="' + it.qty + '" style="width:84px;min-height:38px;padding:4px 8px">' +
+                '<label style="font-size:11px;color:var(--slate-500)">₱ Rate</label>' +
+                '<input class="input" type="number" min="0" step="0.01" data-edit-rate="' + idx + '" value="' + it.rate + '" style="width:92px;min-height:38px;padding:4px 8px">' +
+                '<b style="margin-inline-start:auto;font-size:13px">' + fmtMoney(roundDec((Number(it.qty) || 0) * (Number(it.rate) || 0))) + '</b>' +
+              '</div>' +
+            '</div>'
+          )).join("") +
+          '<div class="row" style="margin-top:4px">' +
+            '<select class="input" id="edit-add-item" style="flex:1">' +
+              state.catalog.map(c => '<option value="' + c.id + '">' + escapeHtml(c.en + ' — ' + fmtMoney(c.rate) + '/' + (c.unit === "per_kg" ? 'kg' : 'pc')) + '</option>').join("") +
+            '</select>' +
+            '<button type="button" class="btn btn-outline btn-sm" id="btn-edit-add-item" style="white-space:nowrap">＋ Add</button>' +
+          '</div>' +
+          '<div class="row" style="margin-top:8px;flex-wrap:wrap">' +
+            '<div class="field" style="flex:1;min-width:120px"><label>Discount (₱)</label><input class="input" type="number" min="0" step="0.5" id="edit-discount" value="' + (Number(d.discountVal) || 0) + '"></div>' +
+            '<div class="field" style="flex:1;min-width:140px"><label>Ready Date</label><input class="input" type="date" id="edit-ready-date" value="' + escapeHtml(d.expectedDate) + '"></div>' +
+          '</div>' +
+          '<div class="field"><label>Notes</label><input class="input" id="edit-notes" value="' + escapeHtml(d.notes) + '"></div>' +
+          '<div class="field"><label>Reason for Edit (saved in audit history)</label><input class="input" id="edit-reason" placeholder="e.g. Wrong weight entered (55kg instead of 5.5kg)" value="' + escapeHtml(d.reason) + '"></div>' +
+          '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:10px;font-size:13px">' +
+            '<div class="row-between"><span>Original Total</span><span style="text-decoration:line-through;color:var(--slate-500)">' + fmtMoney(ord.totalAmount) + '</span></div>' +
+            '<div class="row-between" style="font-weight:800;font-size:16px"><span>New Total</span><span>' + fmtMoney(calc.total) + '</span></div>' +
+            '<div class="row-between"><span>Already Paid</span><span>' + fmtMoney(paid) + '</span></div>' +
+            '<div class="row-between" style="font-weight:800;color:' + (newBal > 0 ? 'var(--rose)' : 'var(--green)') + '"><span>New Balance Due</span><span>' + fmtMoney(newBal) + '</span></div>' +
+            (refund > 0 ? '<div style="margin-top:6px;font-weight:800;color:#B45309">⚠️ Customer overpaid — return ' + fmtMoney(refund) + '</div>' : '') +
+          '</div>' +
+          (history.length > 0 ? (
+            '<div style="margin-top:10px;font-size:11px;color:var(--slate-500)">' +
+              '<div style="font-weight:800;margin-bottom:4px">AUDIT HISTORY</div>' +
+              history.map(h => '<div style="padding:3px 0;border-top:1px solid var(--slate-100)">' + escapeHtml(String(h.at || "").slice(0, 16).replace("T", " ")) + ' · <b>' + escapeHtml(h.by || "") + '</b> · ' + escapeHtml(h.summary || h.action || "") + '</div>').join("") +
+            '</div>'
+          ) : '') +
+          '<div class="row" style="margin-top:12px">' +
+            '<button type="button" class="btn btn-outline" id="btn-edit-cancel">Cancel</button>' +
+            '<button type="button" class="btn btn-green" id="btn-edit-save">💾 Save Changes</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
   function renderReceiptModal(order) {
     const wClass = state.shop.paperWidth >= 80 ? "w80" : "w58";
     const recShopName = order.shopName || state.shop.name || "LaundryExpress POS";
@@ -3499,7 +3742,9 @@
               '</div>' +
             '</div>'
           ) : '') +
+          (order.voided ? '<div style="margin-top:10px;background:#FFF1F2;border:1.5px solid #FDA4AF;color:#9F1239;border-radius:12px;padding:9px 11px;font-size:13px;font-weight:800;text-align:center">🚫 VOIDED ORDER — ' + escapeHtml(order.voidReason || "Cancelled") + '</div>' : '') +
           '<div id="printable-receipt" class="receipt-paper ' + wClass + '">' +
+            (order.voided ? '<div style="text-align:center;font-weight:800;font-size:15px;border:2px solid #000;padding:2px;margin-bottom:6px">*** VOIDED / CANCELLED ***</div>' : '') +
             '<div style="text-align:center;font-weight:800;font-size:15px">' + escapeHtml(recShopName) + '</div>' +
             (recAddress ? '<div style="text-align:center;font-size:11px;margin-top:2px">' + escapeHtml(recAddress) + '</div>' : '') +
             (recPhone ? '<div style="text-align:center;font-size:11px;margin-top:2px">Contact No.: ' + escapeHtml(recPhone) + '</div>' : '') +
@@ -3637,8 +3882,8 @@
             ? '<p style="font-size:13px;color:var(--slate-500)">No previous orders.</p>'
             : orders.map(o =>
                 '<div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:13px">' +
-                  '<div><b>' + escapeHtml(o.orderNumber) + '</b> (' + o.stage.toUpperCase() + ')<div style="font-size:11px;color:var(--slate-500)">' + o.orderedAt.slice(0, 10) + '</div></div>' +
-                  '<div style="text-align:end"><b>' + fmtMoney(o.totalAmount) + '</b><div style="font-size:11px;color:var(--rose)">Due: ' + fmtMoney(o.balanceDue) + '</div></div>' +
+                  '<div><b style="' + (o.voided ? 'text-decoration:line-through;color:#9F1239' : '') + '">' + escapeHtml(o.orderNumber) + '</b> (' + (o.voided ? 'VOIDED' : o.stage.toUpperCase()) + ')<div style="font-size:11px;color:var(--slate-500)">' + o.orderedAt.slice(0, 10) + '</div></div>' +
+                  '<div style="text-align:end"><b style="' + (o.voided ? 'text-decoration:line-through;color:#9F1239' : '') + '">' + fmtMoney(o.totalAmount) + '</b><div style="font-size:11px;color:' + (o.voided ? '#9F1239' : 'var(--rose)') + '">' + (o.voided ? 'Voided' : ('Due: ' + fmtMoney(o.balanceDue))) + '</div></div>' +
                 '</div>'
               ).join("")
           ) +
@@ -4095,16 +4340,235 @@
     document.querySelectorAll("[data-advance-order]").forEach(b => {
       b.onclick = () => {
         const ord = state.orders.find(o => o.id === b.getAttribute("data-advance-order"));
-        if (!ord) return;
+        if (!ord || ord.voided) return;
         const idx = state.stages.findIndex(s => s.code === ord.stage);
         if (idx >= 0 && idx + 1 < state.stages.length) {
+          const fromCode = ord.stage;
           const next = state.stages[idx + 1];
           ord.stage = next.code;
           enqueueSync("status_update", ord.id, "update_status", { to_stage_code: next.code });
+          ui.lastStageChange = { orderId: ord.id, from: fromCode, to: next.code, until: Date.now() + 10000 };
+          scheduleUndoBarExpiry();
           persist();
           render();
-          toast(ord.orderNumber + " -> " + next.en);
         }
+      };
+    });
+
+    // ---- Cashier Error Recovery: Undo / Back Stage, Edit Order, Void & Restore ----
+    const undoLastBtn = document.getElementById("btn-undo-last-stage");
+    if (undoLastBtn) undoLastBtn.onclick = () => {
+      const lc = ui.lastStageChange;
+      ui.lastStageChange = null;
+      if (!lc) { render(); return; }
+      const ord = state.orders.find(o => o.id === lc.orderId);
+      if (ord && !ord.voided && ord.stage === lc.to) {
+        revertOrderStage(ord, lc.from);
+        toast("Undone — " + ord.orderNumber + " is back to " + stageLabel(lc.from));
+      }
+      render();
+    };
+
+    document.querySelectorAll("[data-undo-stage]").forEach(b => {
+      b.onclick = () => {
+        const ord = state.orders.find(o => o.id === b.getAttribute("data-undo-stage"));
+        if (!ord || ord.voided) return;
+        const idx = state.stages.findIndex(s => s.code === ord.stage);
+        if (idx <= 0) return;
+        const prev = state.stages[idx - 1];
+        if (typeof confirm === "function" && !confirm("Move " + ord.orderNumber + " back from " + stageLabel(ord.stage) + " to " + prev.en + "?")) return;
+        revertOrderStage(ord, prev.code);
+        ui.lastStageChange = null;
+        render();
+        toast(ord.orderNumber + " moved back to " + prev.en);
+      };
+    });
+
+    document.querySelectorAll("[data-edit-order]").forEach(b => {
+      b.onclick = () => {
+        if (!canRole("void_edit") || isReadOnly()) { toast("Only the Store Owner (or staff allowed to Void / Edit) can edit orders."); return; }
+        const ord = state.orders.find(o => o.id === b.getAttribute("data-edit-order"));
+        if (!ord || ord.voided) return;
+        ui.editOrderDraft = {
+          orderId: ord.id,
+          items: (ord.items || []).map(i => ({ id: i.id, name: i.name, svc: i.svc, unit: i.unit, rate: Number(i.rate) || 0, qty: Number(i.qty) || 0 })),
+          customerName: ord.customerName || "",
+          customerMobile: ord.customerMobile || "",
+          notes: ord.notes || "",
+          expectedDate: String(ord.expectedDate || "").slice(0, 10),
+          discountVal: Number(ord.discountAmount) || 0,
+          reason: ""
+        };
+        ui.activeReceiptOrder = null;
+        render();
+      };
+    });
+
+    if (ui.editOrderDraft) {
+      const d = ui.editOrderDraft;
+      const bindText = (id, key) => { const el = document.getElementById(id); if (el) el.oninput = () => { d[key] = el.value; }; };
+      bindText("edit-cust-name", "customerName");
+      bindText("edit-cust-mobile", "customerMobile");
+      bindText("edit-notes", "notes");
+      bindText("edit-reason", "reason");
+      const dateEl = document.getElementById("edit-ready-date");
+      if (dateEl) dateEl.onchange = () => { d.expectedDate = dateEl.value; };
+      const discEl = document.getElementById("edit-discount");
+      if (discEl) discEl.onchange = () => { d.discountVal = Math.max(0, Number(discEl.value) || 0); render(); };
+      document.querySelectorAll("[data-edit-qty]").forEach(inp => {
+        inp.onchange = () => { const i = Number(inp.getAttribute("data-edit-qty")); if (d.items[i]) { d.items[i].qty = Math.max(0, Number(inp.value) || 0); render(); } };
+      });
+      document.querySelectorAll("[data-edit-rate]").forEach(inp => {
+        inp.onchange = () => { const i = Number(inp.getAttribute("data-edit-rate")); if (d.items[i]) { d.items[i].rate = Math.max(0, Number(inp.value) || 0); render(); } };
+      });
+      document.querySelectorAll("[data-edit-remove]").forEach(btn => {
+        btn.onclick = () => { const i = Number(btn.getAttribute("data-edit-remove")); d.items.splice(i, 1); render(); };
+      });
+      const addBtn = document.getElementById("btn-edit-add-item");
+      if (addBtn) addBtn.onclick = () => {
+        const sel = document.getElementById("edit-add-item");
+        const cat = state.catalog.find(c => String(c.id) === String(sel ? sel.value : ""));
+        if (!cat) return;
+        const existing = d.items.find(i => String(i.id) === String(cat.id));
+        if (existing) existing.qty = roundDec((Number(existing.qty) || 0) + 1);
+        else d.items.push({ id: cat.id, name: cat.en, svc: cat.svcEn, unit: cat.unit, rate: Number(cat.rate) || 0, qty: 1 });
+        render();
+      };
+      const closeEdit = () => { ui.editOrderDraft = null; render(); };
+      const ec1 = document.getElementById("btn-edit-close");
+      const ec2 = document.getElementById("btn-edit-cancel");
+      const ecBg = document.getElementById("modal-edit-order-bg");
+      if (ec1) ec1.onclick = closeEdit;
+      if (ec2) ec2.onclick = closeEdit;
+      if (ecBg) ecBg.onclick = closeEdit;
+
+      const saveEdit = document.getElementById("btn-edit-save");
+      if (saveEdit) saveEdit.onclick = () => {
+        const ord = state.orders.find(o => o.id === d.orderId);
+        if (!ord || ord.voided) { ui.editOrderDraft = null; render(); return; }
+        const calc = computeOrderTotalsFromItems(d.items, d.discountVal);
+        if (calc.lines.length === 0) { toast("An order needs at least 1 item. Use 🚫 Void to cancel the order instead."); return; }
+        const newName = (d.customerName || "").trim() || "Walk-in Customer";
+        const newMob = (d.customerMobile || "").trim();
+        const newNotes = (d.notes || "").trim();
+        const changes = [];
+        const oldTotal = Number(ord.totalAmount) || 0;
+        if (Math.abs(oldTotal - calc.total) > 0.004) changes.push("Total " + fmtSmsMoney(oldTotal) + " -> " + fmtSmsMoney(calc.total));
+        const oldSig = JSON.stringify((ord.items || []).map(i => [i.name, Number(i.qty), Number(i.rate)]));
+        const newSig = JSON.stringify(calc.lines.map(i => [i.name, i.qty, i.rate]));
+        if (oldSig !== newSig) changes.push("Items updated (" + calc.lines.length + " line" + (calc.lines.length === 1 ? "" : "s") + ")");
+        if (newName !== (ord.customerName || "")) changes.push("Customer -> " + newName);
+        if (newMob !== (ord.customerMobile || "")) changes.push("Mobile -> " + (newMob || "none"));
+        if (newNotes !== (ord.notes || "")) changes.push("Notes updated");
+        const dateChanged = d.expectedDate && d.expectedDate !== String(ord.expectedDate || "").slice(0, 10);
+        if (dateChanged) changes.push("Ready date -> " + d.expectedDate);
+        if (changes.length === 0) { toast("No changes to save."); return; }
+        const reason = (d.reason || "").trim();
+        const summary = changes.join("; ") + (reason ? " | Reason: " + reason : "");
+        const paid = Number(ord.amountPaid) || 0;
+        const bal = Math.max(0, roundDec(calc.total - paid));
+        Object.assign(ord, {
+          items: calc.lines,
+          garments: calc.garments,
+          subtotal: calc.subtotal,
+          discountAmount: calc.discountAmount,
+          vatAmount: calc.vatAmount,
+          totalAmount: calc.total,
+          balanceDue: bal,
+          paymentStatus: bal <= 0.0001 ? "paid" : (paid > 0 ? "partial" : "unpaid"),
+          customerName: newName,
+          customerMobile: newMob,
+          notes: newNotes
+        });
+        if (dateChanged) ord.expectedDate = new Date(d.expectedDate + "T12:00:00").toISOString();
+        appendOrderLog(ord, "edit", summary);
+        const nowIso = new Date().toISOString();
+        enqueueSync("order_edit", ord.id, "edit", {
+          items: ord.items,
+          garments: ord.garments,
+          subtotal: ord.subtotal,
+          discountAmount: ord.discountAmount,
+          vatAmount: ord.vatAmount,
+          totalAmount: ord.totalAmount,
+          customerName: ord.customerName,
+          customerMobile: ord.customerMobile,
+          notes: ord.notes,
+          expectedDate: ord.expectedDate,
+          editSummary: summary,
+          by: (state.currentUser && state.currentUser.name) || "Staff",
+          at: nowIso
+        });
+        ui.editOrderDraft = null;
+        persist();
+        render();
+        const refundAmt = roundDec(paid - calc.total);
+        toast(refundAmt > 0.004 ? ("Order updated — return " + fmtMoney(refundAmt) + " to customer") : ("Order " + ord.orderNumber + " updated"));
+      };
+    }
+
+    document.querySelectorAll("[data-void-order]").forEach(b => {
+      b.onclick = () => {
+        if (!canRole("void_edit") || isReadOnly()) { toast("Only the Store Owner (or staff allowed to Void / Edit) can void orders."); return; }
+        ui.voidOrderTargetId = b.getAttribute("data-void-order") || "";
+        ui.voidReasonText = "";
+        ui.activeReceiptOrder = null;
+        render();
+      };
+    });
+
+    if (ui.voidOrderTargetId) {
+      document.querySelectorAll("[data-void-reason]").forEach(c => {
+        c.onclick = () => { ui.voidReasonText = c.getAttribute("data-void-reason") || ""; render(); };
+      });
+      const vrInp = document.getElementById("void-reason-input");
+      if (vrInp) vrInp.oninput = () => { ui.voidReasonText = vrInp.value; };
+      const closeVoid = () => { ui.voidOrderTargetId = ""; ui.voidReasonText = ""; render(); };
+      const vc1 = document.getElementById("btn-void-close");
+      const vc2 = document.getElementById("btn-void-cancel");
+      const vBg = document.getElementById("modal-void-bg");
+      if (vc1) vc1.onclick = closeVoid;
+      if (vc2) vc2.onclick = closeVoid;
+      if (vBg) vBg.onclick = closeVoid;
+      const vConfirm = document.getElementById("btn-void-confirm");
+      if (vConfirm) vConfirm.onclick = () => {
+        const ord = state.orders.find(o => o.id === ui.voidOrderTargetId);
+        const reason = (ui.voidReasonText || "").trim();
+        if (!ord) { closeVoid(); return; }
+        if (reason.length < 3) { toast("Please select or type a reason for voiding."); return; }
+        const nowIso = new Date().toISOString();
+        const actor = (state.currentUser && state.currentUser.name) || "Staff";
+        ord.voided = true;
+        ord.voidReason = reason;
+        ord.voidedAt = nowIso;
+        ord.voidedBy = actor;
+        appendOrderLog(ord, "void", "Voided: " + reason);
+        enqueueSync("order_void", ord.id, "void", { reason: reason, by: actor, at: nowIso });
+        if (ui.lastStageChange && ui.lastStageChange.orderId === ord.id) ui.lastStageChange = null;
+        ui.voidOrderTargetId = "";
+        ui.voidReasonText = "";
+        persist();
+        render();
+        toast(Number(ord.amountPaid) > 0 ? (ord.orderNumber + " voided — return " + fmtMoney(ord.amountPaid) + " to customer") : (ord.orderNumber + " voided"));
+      };
+    }
+
+    document.querySelectorAll("[data-restore-order]").forEach(b => {
+      b.onclick = () => {
+        if (!canRole("void_edit") || isReadOnly()) return;
+        const ord = state.orders.find(o => o.id === b.getAttribute("data-restore-order"));
+        if (!ord || !ord.voided) return;
+        if (typeof confirm === "function" && !confirm("Restore voided order " + ord.orderNumber + "? It will count in sales again.")) return;
+        const nowIso = new Date().toISOString();
+        const actor = (state.currentUser && state.currentUser.name) || "Staff";
+        ord.voided = false;
+        ord.voidReason = "";
+        ord.voidedAt = "";
+        ord.voidedBy = "";
+        appendOrderLog(ord, "restore", "Restored voided order");
+        enqueueSync("order_void", ord.id, "restore", { restore: true, by: actor, at: nowIso });
+        persist();
+        render();
+        toast(ord.orderNumber + " restored");
       };
     });
 
@@ -4185,7 +4649,7 @@
     const csvBtn = document.getElementById("btn-export-csv");
     if (csvBtn) csvBtn.onclick = async () => {
       try {
-        const xlsxBytes = buildOrdersSummaryXlsxBytes(state.orders || []);
+        const xlsxBytes = buildOrdersSummaryXlsxBytes(liveOrders());
         const safeShop = String(state.shop.name || "LaundryExpressPOS").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "LaundryExpressPOS";
         const dateTag = new Date().toISOString().slice(0, 10);
         const fileName = safeShop + "_Orders_Summary_" + dateTag + ".xlsx";

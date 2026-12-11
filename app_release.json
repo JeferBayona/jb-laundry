@@ -1,6 +1,6 @@
 {
-    "version_code":  18,
-    "version_name":  "1.0.18",
-    "release_notes":  "Added Plug-and-Play Direct Bluetooth 58mm/80mm ESC/POS Thermal Printing (Goojprt PT-210, MTP-2, Xprinter, Hoin, Sunmi) with scannable thermal QR codes, auto-print option, and cash drawer kick.",
+    "version_code":  19,
+    "version_name":  "1.0.19",
+    "release_notes":  "Added Cashier Error Recovery: Void/Cancel \u0026 Restore Orders with audit reasons, Edit Saved Orders (fix weight/qty/price/notes with automatic balance recalculation), and 1-tap Undo / Move Stage Backward.",
     "force_update":  false
 }

@@ -484,6 +484,11 @@ def init_db() -> None:
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS vat_reg TEXT")
             db.execute("ALTER TABLE shops ADD COLUMN IF NOT EXISTS catalog_json TEXT")
             db.execute("ALTER TABLE shop_users ADD COLUMN IF NOT EXISTS permissions_json TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS voided INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS void_reason TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS voided_at TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS voided_by TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS edit_log_json TEXT")
         else:
             cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
             if "grace_ends_at" not in cols:
@@ -505,6 +510,17 @@ def init_db() -> None:
             u_cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shop_users)")}
             if "permissions_json" not in u_cols:
                 db.execute("ALTER TABLE shop_users ADD COLUMN permissions_json TEXT")
+            o_cols = {r["name"] for r in db.fetchall("PRAGMA table_info(orders)")}
+            if "voided" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN voided INTEGER NOT NULL DEFAULT 0")
+            if "void_reason" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN void_reason TEXT")
+            if "voided_at" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN voided_at TEXT")
+            if "voided_by" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN voided_by TEXT")
+            if "edit_log_json" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN edit_log_json TEXT")
         db.execute("UPDATE shops SET app_label = name WHERE app_label IS NULL OR app_label = ''")
         db.execute("UPDATE shops SET owner_mobile = phone WHERE owner_mobile IS NULL OR owner_mobile = ''")
 
@@ -670,8 +686,53 @@ DEFAULT_STAFF_PERMISSIONS: dict[str, bool] = {
     "reports": False,
     "settings": False,
     "store_switch": False,
+    "void_edit": False,
 }
 OWNER_PERMISSIONS: dict[str, bool] = {k: True for k in DEFAULT_STAFF_PERMISSIONS}
+
+
+def parse_edit_log(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw) if isinstance(raw, str) else raw
+        return [x for x in val if isinstance(x, dict)][-30:] if isinstance(val, list) else []
+    except Exception:
+        return []
+
+
+def serialize_order_row(r: dict[str, Any]) -> dict[str, Any]:
+    try:
+        items = json.loads(r.get("items_json") or "[]")
+    except Exception:
+        items = []
+    return {
+        "id": r["id"],
+        "orderNumber": r["order_number"],
+        "invoiceNumber": r["invoice_number"],
+        "customerId": r.get("customer_id"),
+        "customerName": r["customer_name"],
+        "customerMobile": r.get("customer_mobile") or "",
+        "items": items,
+        "garments": r["garments"],
+        "subtotal": r["subtotal"],
+        "discountAmount": r["discount_amount"],
+        "vatAmount": r["vat_amount"],
+        "totalAmount": r["total_amount"],
+        "amountPaid": r["amount_paid"],
+        "balanceDue": r["balance_due"],
+        "paymentStatus": r["payment_status"],
+        "stage": r["stage"],
+        "notes": r.get("notes") or "",
+        "orderedAt": r["ordered_at"],
+        "expectedDate": r["expected_date"],
+        "voided": bool(r.get("voided") or 0),
+        "voidReason": r.get("void_reason") or "",
+        "voidedAt": r.get("voided_at") or "",
+        "voidedBy": r.get("voided_by") or "",
+        "editLog": parse_edit_log(r.get("edit_log_json")),
+        "synced": True,
+    }
 
 
 def parse_user_permissions(user_row: dict[str, Any] | None) -> dict[str, bool]:
@@ -1004,7 +1065,7 @@ def build_linked_stores_performance(
                  COALESCE(SUM(CASE WHEN stage = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count,
                  COALESCE(SUM(CASE WHEN stage = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered_count
                FROM orders
-               WHERE shop_id = ?""",
+               WHERE shop_id = ? AND COALESCE(voided, 0) = 0""",
             (today_prefix, today_prefix, month_prefix, sid),
         ) or {}
 
@@ -1136,6 +1197,19 @@ def render_public_order_tracker_html(
 </html>"""
 
     cur_stage = str(order.get("stage") or "received").lower()
+    if order.get("voided"):
+        return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order Cancelled</title></head>
+<body style="margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#F1F5F9;color:#0F172A;padding:18px">
+  <div style="max-width:460px;margin:0 auto;background:#fff;border-radius:18px;padding:20px;box-shadow:0 8px 24px rgba(15,23,42,0.08)">
+    <h1 style="margin:0 0 4px;font-size:22px">{shop_title}</h1>
+    <div style="font-size:14px;color:#64748B;margin-bottom:14px">Order No: <b>{esc(order.get('order_number') or req_order_no or 'N/A')}</b></div>
+    <div style="background:#FFF1F2;border:1px solid #FECDD3;color:#9F1239;padding:13px;border-radius:12px;font-size:14px;font-weight:700">
+      This order was cancelled by the store. Please contact the shop if you have questions.
+    </div>
+  </div>
+</body></html>"""
     cur_rank = STAGE_RANK.get(cur_stage, 1)
     try:
         items = json.loads(order.get("items_json") or "[]")
@@ -1548,6 +1622,7 @@ def handle_http_request(
                 "balance_due": ord_row["balance_due"],
                 "payment_status": ord_row["payment_status"],
                 "expected_date": ord_row["expected_date"],
+                "voided": bool(ord_row.get("voided") or 0),
                 "updated_at": ord_row["updated_at"],
             })
 
@@ -1864,28 +1939,7 @@ def handle_http_request(
 
             customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
             orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
-            orders = [{
-                "id": r["id"],
-                "orderNumber": r["order_number"],
-                "invoiceNumber": r["invoice_number"],
-                "customerId": r["customer_id"],
-                "customerName": r["customer_name"],
-                "customerMobile": r["customer_mobile"],
-                "items": json.loads(r["items_json"]),
-                "garments": r["garments"],
-                "subtotal": r["subtotal"],
-                "discountAmount": r["discount_amount"],
-                "vatAmount": r["vat_amount"],
-                "totalAmount": r["total_amount"],
-                "amountPaid": r["amount_paid"],
-                "balanceDue": r["balance_due"],
-                "paymentStatus": r["payment_status"],
-                "stage": r["stage"],
-                "notes": r["notes"],
-                "orderedAt": r["ordered_at"],
-                "expectedDate": r["expected_date"],
-                "synced": True,
-            } for r in orders_raw]
+            orders = [serialize_order_row(r) for r in orders_raw]
             payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), limits["max_staff"]) if live_role == "owner" else ([], [])
@@ -2158,28 +2212,7 @@ def handle_http_request(
 
             customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
             orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
-            orders = [{
-                "id": r["id"],
-                "orderNumber": r["order_number"],
-                "invoiceNumber": r["invoice_number"],
-                "customerId": r["customer_id"],
-                "customerName": r["customer_name"],
-                "customerMobile": r["customer_mobile"],
-                "items": json.loads(r["items_json"]),
-                "garments": r["garments"],
-                "subtotal": r["subtotal"],
-                "discountAmount": r["discount_amount"],
-                "vatAmount": r["vat_amount"],
-                "totalAmount": r["total_amount"],
-                "amountPaid": r["amount_paid"],
-                "balanceDue": r["balance_due"],
-                "paymentStatus": r["payment_status"],
-                "stage": r["stage"],
-                "notes": r["notes"],
-                "orderedAt": r["ordered_at"],
-                "expectedDate": r["expected_date"],
-                "synced": True,
-            } for r in orders_raw]
+            orders = [serialize_order_row(r) for r in orders_raw]
             payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
@@ -2222,6 +2255,8 @@ def handle_http_request(
         ops = body.get("operations") or []
 
         with db_session() as db:
+            push_perms: dict[str, bool] = dict(OWNER_PERMISSIONS)
+            push_actor = "Owner"
             if claims and claims.get("scope") == "shop_user":
                 uid_claim = int(claims.get("user_id") or 0)
                 sid_claim = str(claims.get("sid") or "")
@@ -2229,6 +2264,8 @@ def handle_http_request(
                     u_live = db.fetchone("SELECT * FROM shop_users WHERE id = ? AND is_active = 1", (uid_claim,))
                     if not u_live:
                         return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Account deactivated."})
+                    push_perms = parse_user_permissions(u_live)
+                    push_actor = str(u_live.get("name") or u_live.get("mobile") or "Staff")
                 if sid_claim:
                     sess = db.fetchone("SELECT * FROM active_sessions WHERE session_id = ?", (sid_claim,))
                     if not sess:
@@ -2351,7 +2388,11 @@ def handle_http_request(
                     existing = db.fetchone("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop["id"], eid))
                     target_stage = payload.get("to_stage_code", "processing")
                     sim_ready_sent = bool(payload.get("simAutoSmsSent"))
-                    if existing:
+                    is_undo = bool(payload.get("undo"))
+                    if existing and is_undo and target_stage in STAGE_RANK and not existing.get("voided"):
+                        db.execute("UPDATE orders SET stage = ?, updated_at = ? WHERE shop_id = ? AND id = ?", (target_stage, now, shop["id"], eid))
+                        results.append({"operation_uuid": op_uuid, "status": "applied_undo"})
+                    elif existing:
                         if STAGE_RANK.get(target_stage, 0) >= STAGE_RANK.get(existing["stage"], 0):
                             db.execute("UPDATE orders SET stage = ?, updated_at = ? WHERE shop_id = ? AND id = ?", (target_stage, now, shop["id"], eid))
                             if target_stage == "ready" and existing["customer_mobile"]:
@@ -2377,6 +2418,78 @@ def handle_http_request(
                             results.append({"operation_uuid": op_uuid, "status": "conflict_resolved"})
                     else:
                         results.append({"operation_uuid": op_uuid, "status": "rejected"})
+
+                elif etype == "order_void":
+                    existing = db.fetchone("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop["id"], eid))
+                    if not push_perms.get("void_edit"):
+                        results.append({"operation_uuid": op_uuid, "status": "forbidden"})
+                    elif not existing:
+                        results.append({"operation_uuid": op_uuid, "status": "rejected"})
+                    else:
+                        log = parse_edit_log(existing.get("edit_log_json"))
+                        restore = bool(payload.get("restore"))
+                        actor = str(payload.get("by") or push_actor)[:60]
+                        reason = str(payload.get("reason") or "").strip()[:200]
+                        log.append({
+                            "at": payload.get("at") or now,
+                            "by": actor,
+                            "action": "restore" if restore else "void",
+                            "summary": ("Restored voided order" if restore else ("Voided: " + (reason or "No reason given")))[:240],
+                        })
+                        if restore:
+                            db.execute(
+                                "UPDATE orders SET voided = 0, void_reason = NULL, voided_at = NULL, voided_by = NULL, edit_log_json = ?, updated_at = ? WHERE shop_id = ? AND id = ?",
+                                (json.dumps(log[-30:]), now, shop["id"], eid),
+                            )
+                        else:
+                            db.execute(
+                                "UPDATE orders SET voided = 1, void_reason = ?, voided_at = ?, voided_by = ?, edit_log_json = ?, updated_at = ? WHERE shop_id = ? AND id = ?",
+                                (reason or "No reason given", payload.get("at") or now, actor, json.dumps(log[-30:]), now, shop["id"], eid),
+                            )
+                        results.append({"operation_uuid": op_uuid, "status": "applied"})
+
+                elif etype == "order_edit":
+                    existing = db.fetchone("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop["id"], eid))
+                    if not push_perms.get("void_edit"):
+                        results.append({"operation_uuid": op_uuid, "status": "forbidden"})
+                    elif not existing or existing.get("voided"):
+                        results.append({"operation_uuid": op_uuid, "status": "rejected"})
+                    else:
+                        try:
+                            new_items = payload.get("items") if isinstance(payload.get("items"), list) else json.loads(existing["items_json"] or "[]")
+                            new_total = round(max(0.0, float(payload.get("totalAmount", existing["total_amount"]))), 2)
+                            paid_now = float(existing["amount_paid"])
+                            new_bal = max(0.0, round(new_total - paid_now, 2))
+                            pstat = "paid" if new_bal <= 0.0001 else ("partial" if paid_now > 0 else "unpaid")
+                            log = parse_edit_log(existing.get("edit_log_json"))
+                            log.append({
+                                "at": payload.get("at") or now,
+                                "by": str(payload.get("by") or push_actor)[:60],
+                                "action": "edit",
+                                "summary": str(payload.get("editSummary") or "Order edited")[:240],
+                            })
+                            db.execute(
+                                """UPDATE orders SET customer_name = ?, customer_mobile = ?, items_json = ?, garments = ?, subtotal = ?,
+                                     discount_amount = ?, vat_amount = ?, total_amount = ?, balance_due = ?, payment_status = ?,
+                                     notes = ?, expected_date = ?, edit_log_json = ?, updated_at = ?
+                                   WHERE shop_id = ? AND id = ?""",
+                                (
+                                    str(payload.get("customerName") or existing["customer_name"])[:120],
+                                    str(payload.get("customerMobile") if payload.get("customerMobile") is not None else (existing["customer_mobile"] or ""))[:40],
+                                    json.dumps(new_items),
+                                    int(payload.get("garments", existing["garments"]) or 0),
+                                    round(float(payload.get("subtotal", existing["subtotal"])), 2),
+                                    round(float(payload.get("discountAmount", existing["discount_amount"])), 2),
+                                    round(float(payload.get("vatAmount", existing["vat_amount"])), 2),
+                                    new_total, new_bal, pstat,
+                                    str(payload.get("notes") if payload.get("notes") is not None else (existing["notes"] or ""))[:500],
+                                    str(payload.get("expectedDate") or existing["expected_date"]),
+                                    json.dumps(log[-30:]), now, shop["id"], eid,
+                                ),
+                            )
+                            results.append({"operation_uuid": op_uuid, "status": "applied"})
+                        except Exception:
+                            results.append({"operation_uuid": op_uuid, "status": "rejected"})
 
                 elif etype == "payment":
                     ord_id = payload.get("orderId") or ""
@@ -2473,8 +2586,8 @@ def handle_http_request(
                 for s in raw_shops:
                     s = resolve_shop_subscription_status(db, s)
                     sid = int(s["id"])
-                    ord_cnt = db.fetchone("SELECT COUNT(*) as c FROM orders WHERE shop_id = ?", (sid,))["c"]  # type: ignore[index]
-                    sales_sum = db.fetchone("SELECT COALESCE(SUM(total_amount), 0) as v FROM orders WHERE shop_id = ?", (sid,))["v"]  # type: ignore[index]
+                    ord_cnt = db.fetchone("SELECT COUNT(*) as c FROM orders WHERE shop_id = ? AND COALESCE(voided, 0) = 0", (sid,))["c"]  # type: ignore[index]
+                    sales_sum = db.fetchone("SELECT COALESCE(SUM(total_amount), 0) as v FROM orders WHERE shop_id = ? AND COALESCE(voided, 0) = 0", (sid,))["v"]  # type: ignore[index]
                     staff_cnt = db.fetchone("SELECT COUNT(*) as c FROM shop_users WHERE shop_id = ? AND role != 'owner' AND is_active = 1", (sid,))["c"]  # type: ignore[index]
                     sess_cnt = db.fetchone("SELECT COUNT(*) as c FROM active_sessions WHERE shop_id = ?", (sid,))["c"]  # type: ignore[index]
                     d = dict(s)
