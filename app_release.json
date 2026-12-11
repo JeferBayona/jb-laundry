@@ -1,6 +1,6 @@
 {
-    "version_code":  16,
-    "version_name":  "1.0.16",
-    "release_notes":  "Added Dedicated iOS Application (/ios Standalone iPhone \u0026 iPad App + Native Swift Xcode iOS project) with offline Service Worker, AirPrint receipts, iOS Messages SMS, and iOS Share Sheet Excel export.",
+    "version_code":  17,
+    "version_name":  "1.0.17",
+    "release_notes":  "Removed automatic SMS sending and SMS permission prompts (manual SMS \u0026 WhatsApp sharing remain optional on demand).",
     "force_update":  false
 }

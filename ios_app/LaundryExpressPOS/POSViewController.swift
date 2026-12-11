@@ -133,12 +133,6 @@ final class POSViewController: UIViewController, WKScriptMessageHandler, WKNavig
             isNetworkConnected: function() {
               return !!window.__JBIOS_ONLINE__;
             },
-            canSendDirectSimSms: function() {
-              return false;
-            },
-            hasSimSmsPermission: function() {
-              return false;
-            },
             httpRequestAsync: function(reqId, method, url, headersJson, body) {
               postNative("httpRequestAsync", {
                 reqId: String(reqId || ""),

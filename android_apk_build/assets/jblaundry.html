@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 16 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.16" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 17 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.17" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -302,10 +302,6 @@
         subscriptionStatus: "active", // 'active' | 'trialing' | 'expired_readonly'
         maxStaff: 2,
         whatsappEnabled: true,
-        smsFallbackEnabled: true,
-        autoSimSmsEnabled: true,
-        autoSmsOnReceive: true,
-        autoSmsOnReady: true,
         includeTrackingLinkInSms: true
       },
       planLimits: {
@@ -418,8 +414,6 @@
     selectedCustomerId: "",
     walkInName: "",
     walkInMobile: "",
-    notifyChannel: "sms",
-    autoOpenSmsOnSave: true,
     discountType: "fixed",
     discountVal: 0,
     paymentMode: "full",
@@ -731,44 +725,6 @@
       order.orderNumber + "*" + trackLine + "\n\nPlease contact " + state.shop.name + " for details.";
   }
 
-  function isDirectSimSmsSupported() {
-    try {
-      if (window.JBAndroid && window.JBAndroid.sendAutoSimSms) {
-        if (window.JBAndroid.canSendDirectSimSms) {
-          return !!window.JBAndroid.canSendDirectSimSms();
-        }
-        return true;
-      }
-    } catch (e) {}
-    return false;
-  }
-
-  function hasDirectSimSmsPermission() {
-    try {
-      if (window.JBAndroid && window.JBAndroid.hasSimSmsPermission) {
-        return !!window.JBAndroid.hasSimSmsPermission();
-      }
-    } catch (e) {}
-    return false;
-  }
-
-  window.__onNativeSmsPermission = function(granted) {
-    render();
-  };
-
-  window.__onNativeSmsResult = function(rawPayload) {
-    try {
-      const res = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
-      if (!res || !res.reqId) return;
-      const n = (state.notifications || []).find(x => x.id === res.reqId);
-      if (n) {
-        n.status = res.ok ? (res.status || "sent_via_sim") : (res.fallbackOpened ? "opened_sms_app" : (res.status || "sim_failed"));
-        persist();
-        if (ui.tab === "reports") render();
-      }
-    } catch (e) {}
-  };
-
   function openSmsComposer(phone, text) {
     const cleanPhone = (phone || "").replace(/[^0-9+]/g, "");
     if (window.JBAndroid && window.JBAndroid.openSms) {
@@ -781,55 +737,33 @@
     }
   }
 
-  function sendFreeAutoSms(order, eventType, manualTrigger) {
+  function sendManualSms(order, eventType) {
     const cleanPhone = ((order && order.customerMobile) || "").replace(/[^0-9+]/g, "");
     if (!cleanPhone) return false;
     const msg = buildFreeSmsText(eventType, order);
-    const notifId = "notif-" + Date.now() + "-" + Math.floor(Math.random() * 999);
-
-    if (window.JBAndroid && window.JBAndroid.sendAutoSimSms && state.shop.autoSimSmsEnabled !== false) {
-      state.notifications.unshift({
-        id: notifId,
-        orderNumber: order.orderNumber,
-        mobile: cleanPhone,
-        channel: "sim_sms",
-        eventType: eventType,
-        message: msg,
-        status: "sending_sim",
-        manual: !!manualTrigger,
-        createdAt: new Date().toISOString()
-      });
-      persist();
-      window.JBAndroid.sendAutoSimSms(notifId, cleanPhone, msg);
-      return true;
-    }
-
-    // Fallback when running on a non-Android browser or when background SIM Auto-SMS is turned off
     state.notifications.unshift({
-      id: notifId,
+      id: "notif-" + Date.now() + "-" + Math.floor(Math.random() * 999),
       orderNumber: order.orderNumber,
       mobile: cleanPhone,
       channel: "sms",
       eventType: eventType,
       message: msg,
-      status: manualTrigger ? "opened_sms_app" : "queued_free_tracker",
-      manual: !!manualTrigger,
+      status: "opened_sms_app",
+      manual: true,
       createdAt: new Date().toISOString()
     });
     persist();
-    if (manualTrigger || (window.JBAndroid && window.JBAndroid.openSms)) {
-      openSmsComposer(cleanPhone, msg);
-    }
-    return false;
+    openSmsComposer(cleanPhone, msg);
+    return true;
   }
 
   function recordNotification(order, eventType, manual, explicitChannel) {
     if (!order.customerMobile) return;
-    const chosen = explicitChannel || order.notifyChannel || "sms";
+    const chosen = explicitChannel || "whatsapp";
     if (chosen === "none") return;
     const isWa = chosen === "whatsapp";
     const msg = isWa ? buildWhatsAppTemplate(eventType, order) : buildFreeSmsText(eventType, order);
-    const channel = isWa ? "whatsapp" : "sim_sms";
+    const channel = isWa ? "whatsapp" : "sms";
     const online = isOnlineNow();
     state.notifications.unshift({
       id: "notif-" + Date.now() + "-" + Math.floor(Math.random() * 999),
@@ -2373,7 +2307,7 @@
         '<div>' +
           '<div class="card">' +
             '<div class="row-between" style="margin-bottom:10px">' +
-              '<strong>1. Customer & SMS Notification</strong>' +
+              '<strong>1. Customer Details</strong>' +
               '<select class="input" id="pos-cust-select" style="max-width:220px;min-height:40px;padding:6px 10px">' +
                 '<option value="">' + escapeHtml(t("walkIn")) + '</option>' +
                 state.customers.map(c => '<option value="' + c.id + '" ' + (ui.selectedCustomerId === c.id ? 'selected' : '') + '>' + escapeHtml(c.name + ' (' + c.mobile + ')') + '</option>').join("") +
@@ -2384,28 +2318,11 @@
                 '<div class="field"><label>Walk-in Customer Name (Optional)</label>' +
                   '<input class="input" id="pos-walkin-name" placeholder="e.g. Walk-in / Juan Dela Cruz" value="' + escapeHtml(ui.walkInName) + '">' +
                 '</div>' +
-                '<div class="field"><label>Walk-in Mobile Number for SMS (Optional)</label>' +
-                  '<input class="input" id="pos-walkin-mobile" type="tel" placeholder="e.g. 09171234567 (for SMS receipt & ready alert)" value="' + escapeHtml(ui.walkInMobile) + '">' +
+                '<div class="field" style="margin-bottom:0"><label>Walk-in Mobile Number (Optional)</label>' +
+                  '<input class="input" id="pos-walkin-mobile" type="tel" placeholder="e.g. 09171234567" value="' + escapeHtml(ui.walkInMobile) + '">' +
                 '</div>' +
               '</div>'
-            ) : '<div style="font-size:13px;color:var(--green);font-weight:700;margin-bottom:8px">✓ ' + escapeHtml(selectedCust.name + " · " + selectedCust.mobile) + '</div>') +
-            '<div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:12px;padding:10px;margin-top:4px">' +
-              '<div class="row-between" style="margin-bottom:6px">' +
-                '<div style="font-size:12px;font-weight:700;color:var(--slate-700)">Free Customer Notification:</div>' +
-                '<span style="font-size:10px;font-weight:800;color:var(--green);background:#DCFCE7;padding:2px 8px;border-radius:999px">₱0 FREE AUTO-SMS + QR TRACKER</span>' +
-              '</div>' +
-              '<div class="chips" style="margin:0">' +
-                '<button type="button" class="chip ' + (ui.notifyChannel === "sms" ? "active" : "") + '" data-notify-chan="sms">📩 Free Auto-SMS (SIM)</button>' +
-                '<button type="button" class="chip ' + (ui.notifyChannel === "whatsapp" ? "active" : "") + '" data-notify-chan="whatsapp">💬 WhatsApp</button>' +
-                '<button type="button" class="chip ' + (ui.notifyChannel === "none" ? "active" : "") + '" data-notify-chan="none">🔕 None</button>' +
-              '</div>' +
-              (ui.notifyChannel === "sms" ? (
-                '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--slate-700);margin-top:8px;cursor:pointer">' +
-                  '<input type="checkbox" id="pos-auto-sms" ' + (ui.autoOpenSmsOnSave ? 'checked' : '') + ' style="width:17px;height:17px">' +
-                  '<span>Automatically send free SIM SMS receipt + live tracking link when saved (no manual send needed)</span>' +
-                '</label>'
-              ) : '') +
-            '</div>' +
+            ) : '<div style="font-size:13px;color:var(--green);font-weight:700">✓ ' + escapeHtml(selectedCust.name + " · " + selectedCust.mobile) + '</div>') +
           '</div>' +
           '<div class="row-between" style="margin:12px 0 8px;flex-wrap:wrap;gap:6px">' +
             '<strong style="font-size:14px">Garments & Services (Tap Tile to Add)</strong>' +
@@ -2653,9 +2570,9 @@
         ) +
       '</div>' +
       '<div class="card">' +
-        '<strong>WhatsApp & SMS Notification Delivery History (' + state.notifications.length + ')</strong>' +
+        '<strong>Manual WhatsApp & SMS Notification History (' + state.notifications.length + ')</strong>' +
         (state.notifications.length === 0
-          ? '<p style="color:var(--slate-500);font-size:13px">Automatic Order-Received & Order-Ready messages appear here.</p>'
+          ? '<p style="color:var(--slate-500);font-size:13px">Manual WhatsApp & SMS messages sent to customers appear here.</p>'
           : state.notifications.slice(0, 12).map(n =>
               '<div style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:12px">' +
                 '<div class="row-between"><b>' + escapeHtml(n.orderNumber) + ' · ' + escapeHtml(n.eventType.toUpperCase()) + ' (' + n.channel.toUpperCase() + ')</b>' +
@@ -2804,63 +2721,6 @@
     );
   }
 
-  function renderFreeAutoMessagingCard(isOwner) {
-    const onApk = !!(window.JBAndroid && window.JBAndroid.sendAutoSimSms);
-    const simSupported = isDirectSimSmsSupported();
-    const simPerm = hasDirectSimSmsPermission();
-    const autoOn = state.shop.autoSimSmsEnabled !== false;
-    const onRec = state.shop.autoSmsOnReceive !== false;
-    const onRdy = state.shop.autoSmsOnReady !== false;
-    const incLink = state.shop.includeTrackingLinkInSms !== false;
-
-    return (
-      '<div class="card" style="border:1.5px solid #BBF7D0">' +
-        '<div class="row-between" style="flex-wrap:wrap;gap:6px">' +
-          '<div>' +
-            '<strong>📩 Free Automatic Messaging (SIM Auto-SMS & Live QR Web Tracker)</strong>' +
-            '<div style="font-size:12px;color:var(--slate-500);margin-top:2px">₱0 third-party SMS gateway fees — automatically sends SMS in the background using this phone\'s Unli-Text SIM + free live QR web tracker.</div>' +
-          '</div>' +
-          '<span class="stage-badge" style="background:' + (onApk && simSupported && simPerm && autoOn ? 'var(--green)' : 'var(--primary)') + '">' +
-            (onApk ? (simSupported ? (simPerm ? '✅ SIM AUTO-SMS ACTIVE' : '🔓 PERMISSION NEEDED') : '🌐 WI-FI TABLET MODE') : '🌐 WEB TRACKER MODE') +
-          '</span>' +
-        '</div>' +
-        (onApk && simSupported && !simPerm ? (
-          '<div style="background:#FEF3C7;border:1px solid #FDE68A;color:#92400E;border-radius:11px;padding:10px 12px;font-size:12px;line-height:1.45;margin-top:10px">' +
-            '<div style="font-weight:800;margin-bottom:4px">🔓 1-Time Android 13/14/15 SMS Unlock (if phone says "Permission denied / Restricted setting"):</div>' +
-            '<div>1. Tap <b>Open App Info</b> below → tap <b>⋮ (3-dots top-right)</b> or scroll down → tap <b>Allow restricted settings</b>.</div>' +
-            '<div>2. Tap <b>Permissions → SMS → Allow</b>, then return here!</div>' +
-            '<div class="row" style="margin-top:8px;flex-wrap:wrap">' +
-              '<button class="btn btn-primary btn-sm" id="btn-grant-sim-sms" style="flex:1;min-width:160px">🔓 Request SMS Permission</button>' +
-              '<button class="btn btn-outline btn-sm" id="btn-open-app-info-sms" style="flex:1;min-width:160px;background:#fff">⚙️ Open App Info</button>' +
-            '</div>' +
-          '</div>'
-        ) : '') +
-        '<div style="margin-top:10px;display:grid;gap:8px;font-size:13px">' +
-          '<label style="display:flex;align-items:center;gap:9px;cursor:pointer;font-weight:700">' +
-            '<input type="checkbox" id="set-auto-sim-master" ' + (autoOn ? 'checked' : '') + ' ' + (!isOwner ? 'disabled' : '') + ' style="width:18px;height:18px">' +
-            '<span>Enable Automatic Background SIM SMS (Free via Phone Unli-Text SIM)</span>' +
-          '</label>' +
-          '<label style="display:flex;align-items:center;gap:9px;cursor:pointer">' +
-            '<input type="checkbox" id="set-auto-sms-rec" ' + (onRec ? 'checked' : '') + ' ' + (!isOwner ? 'disabled' : '') + ' style="width:18px;height:18px">' +
-            '<span>Auto-send SMS Receipt when a New Order is Saved</span>' +
-          '</label>' +
-          '<label style="display:flex;align-items:center;gap:9px;cursor:pointer">' +
-            '<input type="checkbox" id="set-auto-sms-rdy" ' + (onRdy ? 'checked' : '') + ' ' + (!isOwner ? 'disabled' : '') + ' style="width:18px;height:18px">' +
-            '<span>Auto-send SMS Alert when Order moves to "Ready for Collection"</span>' +
-          '</label>' +
-          '<label style="display:flex;align-items:center;gap:9px;cursor:pointer">' +
-            '<input type="checkbox" id="set-auto-sms-link" ' + (incLink ? 'checked' : '') + ' ' + (!isOwner ? 'disabled' : '') + ' style="width:18px;height:18px">' +
-            '<span>Include Free Live Web Order Tracking Link & Scannable QR on Receipts/SMS</span>' +
-          '</label>' +
-        '</div>' +
-        '<div class="row" style="margin-top:10px;flex-wrap:wrap">' +
-          '<input class="input" id="test-auto-sms-mobile" type="tel" placeholder="Test mobile (e.g. 09171234567)" style="flex:1;min-width:180px">' +
-          '<button class="btn btn-green btn-sm" id="btn-test-auto-sms" style="min-height:46px">📩 Send Test Auto-SMS</button>' +
-        '</div>' +
-      '</div>'
-    );
-  }
-
   function renderSettings() {
     const isOwner = canRole("settings_admin");
     const planSummary = (state.plans && state.plans.length > 0)
@@ -2868,7 +2728,6 @@
       : "Starter: ₱699.00/mo (1 Owner + 2 Staff) · Standard: ₱1,199.00/mo (1 Owner + 5 Staff)";
     return (
       (isOwner ? renderOwnerStaffManagementCard() : '') +
-      renderFreeAutoMessagingCard(isOwner) +
       '<div class="card">' +
         '<strong>Shop Configuration, Receipt Address & Thermal Printer (PhP ₱)</strong>' +
         '<div class="field" style="margin-top:10px"><label>App / Shop Brand Label ' + (JB_BUILD_CONFIG.productionSaasMode ? '(Personalized via JB Admin Panel)' : '') + '</label>' +
@@ -3050,12 +2909,12 @@
             '<div style="text-align:center;font-size:10px;margin-top:6px">Thank you for choosing ' + escapeHtml(state.shop.name) + '!</div>' +
           '</div>' +
           (!order.customerMobile ? (
-            '<div class="field" style="margin-top:8px"><label>Walk-in Mobile Number for Free Auto-SMS</label>' +
-              '<input class="input" id="receipt-sms-mobile" type="tel" placeholder="Enter mobile (e.g. 09171234567) to send Auto-SMS">' +
+            '<div class="field" style="margin-top:8px"><label>Customer Mobile Number (Optional — for Manual SMS)</label>' +
+              '<input class="input" id="receipt-sms-mobile" type="tel" placeholder="Enter mobile (e.g. 09171234567)">' +
             '</div>'
           ) : '') +
           '<button class="btn btn-primary" id="btn-native-print">🖨️ Print Thermal / Save PDF</button>' +
-          '<button class="btn btn-green" id="btn-sms-share" style="margin-top:8px;background:#0284C7">📩 Send Free Auto-SMS Receipt' + (order.customerMobile ? ' (' + escapeHtml(order.customerMobile) + ')' : '') + '</button>' +
+          '<button class="btn btn-outline" id="btn-sms-share" style="margin-top:8px">📩 Open SMS App with Receipt' + (order.customerMobile ? ' (' + escapeHtml(order.customerMobile) + ')' : '') + '</button>' +
           '<button class="btn btn-outline" id="btn-open-live-tracker" style="margin-top:8px">🔗 View Free Live Order Tracker Page</button>' +
           '<button class="btn btn-green" id="btn-wa-share" style="margin-top:8px">💬 Share Receipt & Live Link on WhatsApp</button>' +
         '</div>' +
@@ -3356,12 +3215,6 @@
     const wMob = document.getElementById("pos-walkin-mobile");
     if (wMob) wMob.oninput = () => { ui.walkInMobile = wMob.value; };
 
-    document.querySelectorAll("[data-notify-chan]").forEach(b => {
-      b.onclick = () => { ui.notifyChannel = b.getAttribute("data-notify-chan"); render(); };
-    });
-    const autoSmsChk = document.getElementById("pos-auto-sms");
-    if (autoSmsChk) autoSmsChk.onchange = () => { ui.autoOpenSmsOnSave = autoSmsChk.checked; };
-
     const posAddCatBtn = document.getElementById("btn-pos-add-catalog");
     if (posAddCatBtn) posAddCatBtn.onclick = () => {
       if (!isOwnerRole()) return;
@@ -3555,7 +3408,7 @@
         customerId: cust ? cust.id : null,
         customerName: cust ? cust.name : (ui.walkInName.trim() || "Walk-in Customer"),
         customerMobile: cust ? cust.mobile : ui.walkInMobile.trim(),
-        notifyChannel: ui.notifyChannel,
+        notifyChannel: "none",
         items: calc.lines,
         garments: calc.garments,
         subtotal: calc.subtotal,
@@ -3584,20 +3437,6 @@
         });
       }
 
-      const shouldAutoSms = !!(
-        ui.notifyChannel === "sms" &&
-        ui.autoOpenSmsOnSave &&
-        order.customerMobile &&
-        state.shop.autoSimSmsEnabled !== false &&
-        state.shop.autoSmsOnReceive !== false
-      );
-      let simSent = false;
-      if (shouldAutoSms) {
-        simSent = sendFreeAutoSms(order, "order_received", false);
-      } else if (ui.notifyChannel === "whatsapp" && order.customerMobile) {
-        recordNotification(order, "order_received", false, "whatsapp");
-      }
-      order.simAutoSmsSent = simSent;
       enqueueSync("order", order.id, "create", order);
 
       ui.cart = [];
@@ -3609,9 +3448,6 @@
       ui.activeReceiptOrder = order;
       persist();
       render();
-      if (simSent) {
-        toast("Order saved & free Auto-SMS sent via SIM to " + order.customerMobile);
-      }
     };
 
     // Orders & Tracking Events
@@ -3630,22 +3466,10 @@
         if (idx >= 0 && idx + 1 < state.stages.length) {
           const next = state.stages[idx + 1];
           ord.stage = next.code;
-          let simReadySent = false;
-          if (next.code === "ready" && ord.customerMobile && ord.notifyChannel !== "none") {
-            if (state.shop.autoSimSmsEnabled !== false && state.shop.autoSmsOnReady !== false) {
-              simReadySent = sendFreeAutoSms(ord, "order_ready", false);
-            } else if (next.notif) {
-              recordNotification(ord, next.notif, false);
-            }
-          } else if (next.notif) {
-            recordNotification(ord, next.notif, false);
-          }
-          enqueueSync("status_update", ord.id, "update_status", { to_stage_code: next.code, simAutoSmsSent: simReadySent });
+          enqueueSync("status_update", ord.id, "update_status", { to_stage_code: next.code });
           persist();
           render();
-          toast(simReadySent
-            ? (ord.orderNumber + " -> Ready! Free Auto-SMS sent to " + ord.customerMobile)
-            : (ord.orderNumber + " -> " + next.en));
+          toast(ord.orderNumber + " -> " + next.en);
         }
       };
     });
@@ -3670,16 +3494,15 @@
         if (!ord) return;
         let targetMob = ord.customerMobile || "";
         if (!targetMob) {
-          const entered = prompt("Enter Walk-in Customer Mobile Number for Free Auto-SMS:", "09");
+          const entered = prompt("Enter Customer Mobile Number:", "09");
           if (!entered || !entered.trim()) return;
           targetMob = entered.trim();
           ord.customerMobile = targetMob;
           persist();
         }
         const evType = ord.stage === "ready" ? "order_ready" : (ord.balanceDue > 0 ? "payment_reminder" : "order_received");
-        const sentSim = sendFreeAutoSms(ord, evType, true);
+        sendManualSms(ord, evType);
         render();
-        if (sentSim) toast("Free Auto-SMS sending via SIM to " + targetMob);
       };
     });
 
@@ -3766,46 +3589,6 @@
       } catch (err) {
         toast("Export failed: " + (err && err.message ? err.message : "Unknown error"));
       }
-    };
-
-    // Free Automatic Messaging Settings Events
-    const grantSimBtn = document.getElementById("btn-grant-sim-sms");
-    if (grantSimBtn) grantSimBtn.onclick = () => {
-      if (window.JBAndroid && window.JBAndroid.requestSimSmsPermission) {
-        window.JBAndroid.requestSimSmsPermission();
-      }
-    };
-    const openAppInfoBtn = document.getElementById("btn-open-app-info-sms");
-    if (openAppInfoBtn) openAppInfoBtn.onclick = () => {
-      if (window.JBAndroid && window.JBAndroid.openAppPermissionSettings) {
-        window.JBAndroid.openAppPermissionSettings();
-      }
-    };
-    const chkSimMaster = document.getElementById("set-auto-sim-master");
-    if (chkSimMaster) chkSimMaster.onchange = () => { state.shop.autoSimSmsEnabled = chkSimMaster.checked; persist(); render(); };
-    const chkSmsRec = document.getElementById("set-auto-sms-rec");
-    if (chkSmsRec) chkSmsRec.onchange = () => { state.shop.autoSmsOnReceive = chkSmsRec.checked; persist(); };
-    const chkSmsRdy = document.getElementById("set-auto-sms-rdy");
-    if (chkSmsRdy) chkSmsRdy.onchange = () => { state.shop.autoSmsOnReady = chkSmsRdy.checked; persist(); };
-    const chkSmsLink = document.getElementById("set-auto-sms-link");
-    if (chkSmsLink) chkSmsLink.onchange = () => { state.shop.includeTrackingLinkInSms = chkSmsLink.checked; persist(); };
-
-    const testAutoSmsBtn = document.getElementById("btn-test-auto-sms");
-    if (testAutoSmsBtn) testAutoSmsBtn.onclick = () => {
-      const inp = document.getElementById("test-auto-sms-mobile");
-      const mob = inp ? inp.value.trim() : "";
-      if (!mob) { toast("Enter a mobile number to test Free Auto-SMS."); return; }
-      const sampleOrder = {
-        orderNumber: (state.shop.prefix || "JB") + "-TEST",
-        customerName: "Test Customer",
-        customerMobile: mob,
-        totalAmount: 150,
-        amountPaid: 150,
-        balanceDue: 0,
-        expectedDate: new Date().toISOString()
-      };
-      const sent = sendFreeAutoSms(sampleOrder, "order_received", true);
-      if (sent) toast("Sending free background SIM Auto-SMS to " + mob + "...");
     };
 
     // Settings Events
@@ -4047,9 +3830,8 @@
         return;
       }
       const evType = o.stage === "ready" ? "order_ready" : "order_received";
-      const sentSim = sendFreeAutoSms(o, evType, true);
+      sendManualSms(o, evType);
       render();
-      if (sentSim) toast("Free Auto-SMS sent via SIM to " + targetMob);
     };
 
     const openTrackerBtn = document.getElementById("btn-open-live-tracker");
