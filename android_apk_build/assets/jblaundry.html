@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 19 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.19" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 20 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.20" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -223,15 +223,88 @@
     { code: "delivered",  en: "Delivered",            color: "#475569", notif: null }
   ];
 
+  const PAYMENT_METHODS = [
+    { code: "cash",          label: "💵 Cash",          short: "CASH" },
+    { code: "gcash",         label: "📱 GCash",         short: "GCASH" },
+    { code: "maya",          label: "💚 Maya",          short: "MAYA" },
+    { code: "card",          label: "💳 Card",          short: "CARD" },
+    { code: "bank_transfer", label: "🏦 Bank Transfer", short: "BANK TRANSFER" },
+    { code: "other",         label: "🧾 Other",         short: "OTHER" }
+  ];
+
+  function formatPayMethodLabel(code) {
+    const found = PAYMENT_METHODS.find(m => m.code === String(code || "").toLowerCase());
+    return found ? found.short : String(code || "CASH").replace(/_/g, " ").toUpperCase();
+  }
+
+  function fmtKgNum(v) {
+    const n = Number(v) || 0;
+    return Math.abs(n - Math.round(n)) < 1e-6 ? String(Math.round(n)) : String(Math.round(n * 100) / 100);
+  }
+
+  function buildKgRangeLabel(minKg, maxKg, isMinLoad) {
+    const mn = Math.max(0, Number(minKg) || 0);
+    const mx = Math.max(0, Number(maxKg) || 0);
+    if (isMinLoad) {
+      const top = mx > 0 ? mx : mn;
+      return top > 0 ? (fmtKgNum(top) + "kg (Minimum Load)") : "Minimum Load";
+    }
+    if (mn > 0 && mx > 0) {
+      if (Math.abs(mn - mx) < 1e-6) return fmtKgNum(mx) + "kg";
+      const lo = Math.min(mn, mx);
+      const hi = Math.max(mn, mx);
+      return fmtKgNum(lo) + "-" + fmtKgNum(hi) + "kg";
+    }
+    if (mx > 0) return "Up to " + fmtKgNum(mx) + "kg";
+    if (mn > 0) return fmtKgNum(mn) + "kg+";
+    return "Per Load";
+  }
+
+  function getCatalogRangeBadge(item) {
+    if (!item || item.unit !== "per_load") return "";
+    if (item.kgRange && String(item.kgRange).trim()) return String(item.kgRange).trim();
+    return buildKgRangeLabel(item.minKg, item.maxKg, !!item.isMinLoad);
+  }
+
+  function doesLoadBracketMatchKg(item, weightKg) {
+    if (!item || item.unit !== "per_load") return false;
+    const w = Number(weightKg);
+    if (!(w > 0)) return false;
+    const mn = Math.max(0, Number(item.minKg) || 0);
+    const mx = Math.max(0, Number(item.maxKg) || mn);
+    if (item.isMinLoad) {
+      const cap = mx > 0 ? mx : mn;
+      return cap > 0 && w <= cap + 1e-6;
+    }
+    if (mn > 0 && mx > 0) {
+      return w >= Math.min(mn, mx) - 1e-6 && w <= Math.max(mn, mx) + 1e-6;
+    }
+    if (mx > 0) return w <= mx + 1e-6;
+    if (mn > 0) return w >= mn - 1e-6;
+    return false;
+  }
+
+  function unitSuffix(unit) {
+    if (unit === "per_load") return "load";
+    if (unit === "per_kg") return "kg";
+    return "pc";
+  }
+
+  function formatCatalogCartName(item) {
+    const base = String(item.en || item.name || "Laundry");
+    const rng = getCatalogRangeBadge(item);
+    return rng ? (base + " [" + rng + "]") : base;
+  }
+
   const DEFAULT_CATALOG = [
-    { id: 1, en: "Regular Load (Kg)", svcEn: "Washing & Ironing", unit: "per_kg", rate: 25.00 },
-    { id: 2, en: "Shirt / Polo",      svcEn: "Washing & Ironing", unit: "per_piece", rate: 35.00 },
-    { id: 3, en: "Pants / Trousers",  svcEn: "Washing & Ironing", unit: "per_piece", rate: 40.00 },
-    { id: 4, en: "Jacket / Hoodie",   svcEn: "Washing",           unit: "per_piece", rate: 90.00 },
-    { id: 5, en: "Dress / Barong",    svcEn: "Washing & Ironing", unit: "per_piece", rate: 85.00 },
-    { id: 6, en: "Blanket / Comforter", svcEn: "Washing",         unit: "per_piece", rate: 180.00 },
-    { id: 7, en: "Bedsheet",          svcEn: "Washing",           unit: "per_piece", rate: 100.00 },
-    { id: 8, en: "Suit (2-Pc)",       svcEn: "Dry Cleaning",      unit: "per_piece", rate: 350.00 }
+    { id: 101, en: "Wash by Staff (Wash, Dry, and Fold)", svcEn: "With No Detergent and No FabCon", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Minimum Load)", rate: 170.00 },
+    { id: 102, en: "Wash by Staff (Wash, Dry, and Fold)", svcEn: "With No Detergent and No FabCon", unit: "per_load", minKg: 10, maxKg: 13, isMinLoad: false, kgRange: "10-13kg", rate: 225.00 },
+    { id: 103, en: "Self Service",                        svcEn: "Customer will Wash, Dry, and Fold", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Minimum Load)", rate: 135.00 },
+    { id: 104, en: "Self Service",                        svcEn: "Customer will Wash, Dry, and Fold", unit: "per_load", minKg: 10, maxKg: 13, isMinLoad: false, kgRange: "10-13kg", rate: 180.00 },
+    { id: 105, en: "Service including Soap and FabCon",   svcEn: "Wash, Dry, Fold (with Soap & FabCon)", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, kgRange: "9kg (Minimum Load)", rate: 240.00 },
+    { id: 106, en: "Service including Soap and FabCon",   svcEn: "Wash, Dry, Fold (with Soap & FabCon)", unit: "per_load", minKg: 10, maxKg: 13, isMinLoad: false, kgRange: "10-13kg", rate: 295.00 },
+    { id: 107, en: "Blanket / Comforter",                 svcEn: "Washing & Drying", unit: "per_piece", rate: 180.00 },
+    { id: 108, en: "Bedsheet",                            svcEn: "Washing & Drying", unit: "per_piece", rate: 100.00 }
   ];
 
   const DEFAULT_STAFF_PERMS = {
@@ -387,6 +460,15 @@
         }
         if (!Array.isArray(merged.catalog) || merged.catalog.some(it => it && (/[\u0600-\u06FF]/.test(JSON.stringify(it)) || it.en === "Dishdasha"))) {
           merged.catalog = JSON.parse(JSON.stringify(DEFAULT_CATALOG));
+          merged.shop.catalogSeedV2 = true;
+        } else if (!merged.shop.catalogSeedV2) {
+          const hasNewLoadSvc = merged.catalog.some(it => it && (it.unit === "per_load" || /wash by staff|self service/i.test(String(it.en || ""))));
+          if (!hasNewLoadSvc) {
+            const oldDefSet = { "Regular Load (Kg)": 1, "Shirt / Polo": 1, "Pants / Trousers": 1, "Jacket / Hoodie": 1, "Dress / Barong": 1, "Blanket / Comforter": 1, "Bedsheet": 1, "Suit (2-Pc)": 1 };
+            const customKept = merged.catalog.filter(it => it && !oldDefSet[it.en]);
+            merged.catalog = JSON.parse(JSON.stringify(DEFAULT_CATALOG)).concat(customKept);
+          }
+          merged.shop.catalogSeedV2 = true;
         }
         if (!Array.isArray(merged.linkedStores)) merged.linkedStores = [];
         if (!Array.isArray(merged.staffMembers)) merged.staffMembers = [];
@@ -422,6 +504,7 @@
     selectedCustomerId: "",
     walkInName: "",
     walkInMobile: "",
+    posFilterKg: "",
     discountType: "fixed",
     discountVal: 0,
     paymentMode: "full",
@@ -432,6 +515,9 @@
     orderSearch: "",
     stageFilter: "",
     customerSearch: "",
+    reportRangePreset: "this_month",
+    reportDateFrom: new Date().toISOString().slice(0, 8) + "01",
+    reportDateTo: new Date().toISOString().slice(0, 10),
     activeReceiptOrder: null,
     activePaymentOrder: null,
     activeHistoryCustomer: null,
@@ -1267,7 +1353,18 @@
               registeredAt: rc.registered_at
             }));
           }
-          if (Array.isArray(data.payments)) state.payments = data.payments;
+          if (Array.isArray(data.payments)) {
+            state.payments = data.payments.map(p => ({
+              id: p.id,
+              orderId: p.orderId || p.order_id || "",
+              type: p.type || "payment",
+              method: p.method || "cash",
+              amount: Number(p.amount) || 0,
+              paidAt: p.paidAt || p.paid_at || "",
+              collectedBy: p.collectedBy || p.collected_by || "",
+              collectedByRole: p.collectedByRole || p.collected_by_role || ""
+            }));
+          }
           if (Array.isArray(data.notifications)) {
             state.notifications = data.notifications.map(n => ({
               id: n.id,
@@ -1560,11 +1657,37 @@
         }
 
         if (state.syncQueue.length === 0 && Array.isArray(pull.orders)) {
-          const sigOf = o => [o.id, o.stage, o.amountPaid, o.paymentStatus, o.totalAmount, !!o.voided, (o.editLog || []).length, o.customerName];
+          const sigOf = o => [o.id, o.stage, o.amountPaid, o.paymentStatus, o.totalAmount, !!o.voided, (o.editLog || []).length, o.customerName, o.createdBy || ""];
+          // Merge pulled orders with any older local archived orders beyond 5,000 window so history is never truncated
+          const pulledIds = new Set(pull.orders.map(o => o.id));
+          const olderArchived = (state.orders || []).filter(o => o && o.synced && !pulledIds.has(o.id));
+          const mergedOrders = pull.orders.concat(olderArchived);
           const prevSig = JSON.stringify(state.orders.map(sigOf));
-          const nextSig = JSON.stringify(pull.orders.map(sigOf));
+          const nextSig = JSON.stringify(mergedOrders.map(sigOf));
           if (prevSig !== nextSig) {
-            state.orders = pull.orders;
+            state.orders = mergedOrders;
+            changed = true;
+          }
+        }
+
+        if (state.syncQueue.length === 0 && Array.isArray(pull.payments)) {
+          const normPay = p => ({
+            id: p.id,
+            orderId: p.orderId || p.order_id || "",
+            type: p.type || "payment",
+            method: p.method || "cash",
+            amount: Number(p.amount) || 0,
+            paidAt: p.paidAt || p.paid_at || "",
+            collectedBy: p.collectedBy || p.collected_by || "",
+            collectedByRole: p.collectedByRole || p.collected_by_role || ""
+          });
+          const remotePays = pull.payments.map(normPay);
+          const remotePayIds = new Set(remotePays.map(p => p.id));
+          const olderPays = (state.payments || []).filter(p => p && !remotePayIds.has(p.id) && String(p.id).indexOf("pay-") !== 0);
+          const mergedPays = remotePays.concat(olderPays);
+          const pSig = list => JSON.stringify(list.map(x => [x.id, x.method, x.amount, x.collectedBy]));
+          if (pSig(state.payments || []) !== pSig(mergedPays)) {
+            state.payments = mergedPays;
             changed = true;
           }
         }
@@ -1985,6 +2108,9 @@
     pushRaw([0x1B, 0x45, 0x00]);
     pushLine("Invoice  : " + (order.invoiceNumber || ""));
     pushLine("Date     : " + String(order.orderedAt || new Date().toISOString()).slice(0, 16).replace("T", " "));
+    if (order.createdBy) {
+      pushLine("Cashier  : " + order.createdBy);
+    }
     wrapEscPosLines("Customer : " + (order.customerName || "Walk-in Customer"), cols).forEach(ln => pushLine(ln));
     if (order.customerMobile) {
       pushLine("Mobile   : " + order.customerMobile);
@@ -1997,7 +2123,9 @@
     // 4. Itemized Garments & Services
     const items = Array.isArray(order.items) ? order.items : [];
     items.forEach(it => {
-      const qtyStr = it.unit === "per_kg" ? (Number(it.qty || 0) + "kg") : String(it.qty || 1);
+      const qtyStr = it.unit === "per_kg"
+        ? (Number(it.qty || 0) + "kg")
+        : (it.unit === "per_load" ? (Number(it.qty || 1) + (Number(it.qty || 1) === 1 ? " load" : " loads")) : String(it.qty || 1));
       const itemLabel = escPosCleanAscii(it.name || "Laundry") + " x" + qtyStr;
       const priceStr = fmtEscPosMoney(it.lineTotal);
       if (itemLabel.length + 1 + priceStr.length <= cols) {
@@ -2025,6 +2153,9 @@
     pushRaw([0x1B, 0x45, 0x00]);
 
     pushLine(escPosTwoCol("Paid:", fmtEscPosMoney(order.amountPaid), cols));
+    if (order.paymentMethod && order.paymentMethod !== "unpaid" && Number(order.amountPaid) > 0) {
+      pushLine(escPosTwoCol("Method:", formatPayMethodLabel(order.paymentMethod), cols));
+    }
     pushRaw([0x1B, 0x45, 0x01]);
     pushLine(escPosTwoCol("Balance Due:", fmtEscPosMoney(order.balanceDue), cols));
     pushRaw([0x1B, 0x45, 0x00]);
@@ -2873,9 +3004,16 @@
           '</div>' +
           '<div class="row-between" style="margin:12px 0 8px;flex-wrap:wrap;gap:6px">' +
             '<strong style="font-size:14px">Garments & Services (Tap Tile to Add)</strong>' +
-            (isOwnerRole() && !isReadOnly()
-              ? '<button type="button" class="btn btn-primary btn-sm" id="btn-pos-add-catalog" style="min-height:36px;padding:5px 12px;font-size:12px">＋ Add Item / Service</button>'
-              : '') +
+            '<div class="row" style="flex-wrap:wrap;gap:6px">' +
+              '<div style="display:flex;align-items:center;gap:5px;background:#fff;border:1.5px solid var(--slate-200);border-radius:10px;padding:3px 8px">' +
+                '<span style="font-size:11px;font-weight:800;color:var(--slate-700)">⚖️ Check Kg:</span>' +
+                '<input class="input" id="pos-weight-helper" type="number" step="0.5" min="0" placeholder="e.g. 9 or 11.5" value="' + escapeHtml(ui.posFilterKg) + '" style="width:92px;min-height:30px;padding:3px 6px;font-size:13px;border:none;background:transparent">' +
+                (ui.posFilterKg ? '<button type="button" id="btn-clear-weight-helper" style="border:none;background:none;color:var(--slate-500);font-weight:800;cursor:pointer">✕</button>' : '') +
+              '</div>' +
+              (isOwnerRole() && !isReadOnly()
+                ? '<button type="button" class="btn btn-primary btn-sm" id="btn-pos-add-catalog" style="min-height:36px;padding:5px 12px;font-size:12px">＋ Add Item / Service</button>'
+                : '') +
+            '</div>' +
           '</div>' +
           (state.catalog.length === 0
             ? '<div class="card" style="text-align:center;color:var(--slate-500);font-size:13px">No items/services yet. ' + (isOwnerRole() ? 'Tap <b>＋ Add Item / Service</b> above to add your laundry services and prices.' : 'Ask the Store Owner to add laundry items & prices.') + '</div>'
@@ -2884,16 +3022,26 @@
                   const inCart = ui.cart.find(c => c.id === item.id);
                   const name = item.en;
                   const svc = item.svcEn;
+                  const rngBadge = getCatalogRangeBadge(item);
+                  const kgMatched = doesLoadBracketMatchKg(item, ui.posFilterKg);
+                  const badgeQtyText = inCart
+                    ? (item.unit === "per_kg" ? (inCart.qty.toFixed(1) + " kg") : (item.unit === "per_load" ? (inCart.qty + (inCart.qty === 1 ? " load" : " loads")) : inCart.qty))
+                    : "";
                   return (
-                    '<div class="garment-btn ' + (inCart ? 'active' : '') + '" data-add-garment="' + item.id + '" role="button" tabindex="0">' +
-                      (inCart ? '<span class="garment-badge">' + (item.unit === "per_kg" ? inCart.qty.toFixed(1) + ' kg' : inCart.qty) + '</span>' : '') +
-                      '<div style="font-weight:800;font-size:15px;padding-inline-end:' + (inCart ? '44px' : '0') + '">' + escapeHtml(name) + '</div>' +
+                    '<div class="garment-btn ' + (inCart ? 'active' : '') + '" data-add-garment="' + item.id + '" role="button" tabindex="0" style="' + (kgMatched && !inCart ? 'border-color:#16A34A;background:#F0FDF4;box-shadow:0 0 0 2px rgba(22,163,74,0.18)' : '') + '">' +
+                      (inCart ? '<span class="garment-badge">' + badgeQtyText + '</span>' : '') +
+                      '<div style="font-weight:800;font-size:14px;line-height:1.25;padding-inline-end:' + (inCart ? '56px' : '0') + '">' + escapeHtml(name) + '</div>' +
+                      (rngBadge ? (
+                        '<div style="margin-top:4px">' +
+                          '<span style="display:inline-block;font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (kgMatched ? '#16A34A;color:#fff' : '#E0F2FE;color:#0369A1') + '">⚖️ ' + escapeHtml(rngBadge) + (kgMatched ? ' ✓' : '') + '</span>' +
+                        '</div>'
+                      ) : '') +
                       '<div>' +
-                        '<div style="font-size:11px;color:var(--slate-500)">' + escapeHtml(svc) + '</div>' +
-                        '<div style="font-size:13px;font-weight:800;color:var(--green);margin-top:3px">' + fmtMoney(item.rate) + '/' + (item.unit === "per_kg" ? "kg" : "pc") + '</div>' +
+                        '<div style="font-size:11px;color:var(--slate-500);margin-top:4px">' + escapeHtml(svc) + '</div>' +
+                        '<div style="font-size:14px;font-weight:800;color:var(--green);margin-top:3px">' + fmtMoney(item.rate) + ' / ' + unitSuffix(item.unit) + '</div>' +
                         (isOwnerRole() && !isReadOnly() ? (
                           '<div style="display:flex;gap:5px;margin-top:8px;padding-top:6px;border-top:1px dashed var(--slate-200)">' +
-                            '<button type="button" class="btn btn-outline btn-sm" data-pos-edit-cat="' + item.id + '" style="flex:1;min-height:30px;padding:3px 6px;font-size:11px">✏️ Edit</button>' +
+                            '<button type="button" class="btn btn-outline btn-sm" data-pos-edit-cat="' + item.id + '" style="flex:1;min-height:30px;padding:3px 6px;font-size:11px">✏️ Edit Price / Kg</button>' +
                             '<button type="button" class="btn btn-rose btn-sm" data-pos-del-cat="' + item.id + '" style="min-height:30px;padding:3px 8px;font-size:11px" title="Delete Item / Service">🗑️</button>' +
                           '</div>'
                         ) : '') +
@@ -2944,8 +3092,8 @@
             : '') +
           (ui.paymentMode !== "pay_later"
             ? '<div class="chips">' +
-                ['cash', 'card', 'bank_transfer', 'other'].map(pm =>
-                  '<button class="chip ' + (ui.paymentMethod === pm ? 'active' : '') + '" data-pay-method="' + pm + '">' + pm.replace("_", " ").toUpperCase() + '</button>'
+                PAYMENT_METHODS.map(pm =>
+                  '<button class="chip ' + (ui.paymentMethod === pm.code ? 'active' : '') + '" data-pay-method="' + pm.code + '">' + escapeHtml(pm.label) + '</button>'
                 ).join("") +
               '</div>'
             : '') +
@@ -3035,6 +3183,8 @@
                 '<div style="margin-top:6px;font-weight:700">' + escapeHtml(o.customerName) + (o.customerMobile ? ' · ' + escapeHtml(o.customerMobile) : '') + '</div>' +
                 '<div style="font-size:12px;color:var(--slate-500);margin-top:3px">' +
                   'Ordered: ' + o.orderedAt.slice(0, 16).replace("T", " ") + ' · Ready: ' + o.expectedDate.slice(0, 10) +
+                  (o.createdBy ? (' · Cashier: <b>' + escapeHtml(o.createdBy) + '</b>') : '') +
+                  (o.paymentMethod && o.paymentMethod !== "unpaid" ? (' · ' + escapeHtml(formatPayMethodLabel(o.paymentMethod))) : '') +
                 '</div>' +
                 '<div style="font-size:13px;margin-top:6px">' +
                   'Items: <b>' + o.garments + '</b> · Total: <b>' + fmtMoney(o.totalAmount) + '</b> · Balance: <b style="color:' + (o.balanceDue > 0 ? 'var(--rose)' : 'var(--green)') + '">' + fmtMoney(o.balanceDue) + ' (' + o.paymentStatus.toUpperCase() + ')</b>' +
@@ -3106,56 +3256,230 @@
     );
   }
 
+  function computeReportDateWindow() {
+    const now = new Date();
+    const todayIso = now.toISOString().slice(0, 10);
+    const preset = ui.reportRangePreset || "this_month";
+    let from = ui.reportDateFrom || todayIso;
+    let to = ui.reportDateTo || todayIso;
+    let label = "This Month";
+
+    if (preset === "today") {
+      from = todayIso;
+      to = todayIso;
+      label = "Today (" + todayIso + ")";
+    } else if (preset === "yesterday") {
+      const y = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
+      from = y;
+      to = y;
+      label = "Yesterday (" + y + ")";
+    } else if (preset === "last_7") {
+      const s = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+      from = s;
+      to = todayIso;
+      label = "Last 7 Days (" + s + " to " + todayIso + ")";
+    } else if (preset === "this_month") {
+      from = todayIso.slice(0, 8) + "01";
+      to = todayIso;
+      label = "This Month (" + todayIso.slice(0, 7) + ")";
+    } else if (preset === "last_month") {
+      const yr = now.getUTCFullYear();
+      const mo = now.getUTCMonth();
+      const firstLastMo = new Date(Date.UTC(mo === 0 ? yr - 1 : yr, mo === 0 ? 11 : mo - 1, 1));
+      const endLastMo = new Date(Date.UTC(yr, mo, 0));
+      from = firstLastMo.toISOString().slice(0, 10);
+      to = endLastMo.toISOString().slice(0, 10);
+      label = "Last Month (" + from.slice(0, 7) + ")";
+    } else if (preset === "all_time") {
+      from = "2000-01-01";
+      to = "2099-12-31";
+      label = "All Time (" + liveOrders().length + " orders)";
+    } else {
+      if (from && to && from > to) {
+        const tmp = from; from = to; to = tmp;
+      }
+      label = from + " to " + to;
+    }
+    return { preset, from, to, label, todayIso, monthPrefix: todayIso.slice(0, 7) };
+  }
+
+  function getFilteredReportOrders() {
+    const win = computeReportDateWindow();
+    return liveOrders().filter(o => {
+      const d = String(o.orderedAt || "").slice(0, 10);
+      return d >= win.from && d <= win.to;
+    });
+  }
+
   function renderReports() {
-    const today = new Date().toISOString().slice(0, 10);
-    const month = today.slice(0, 7);
-    const liveList = liveOrders();
+    const win = computeReportDateWindow();
+    const today = win.todayIso;
+    const month = win.monthPrefix;
+    const allLive = liveOrders();
     const voidedIds = voidedOrderIdSet();
-    const voidedList = state.orders.filter(o => o.voided);
+    const rangeOrders = allLive.filter(o => {
+      const d = String(o.orderedAt || "").slice(0, 10);
+      return d >= win.from && d <= win.to;
+    });
+    const voidedList = state.orders.filter(o => {
+      if (!o || !o.voided) return false;
+      const d = String(o.orderedAt || "").slice(0, 10);
+      return d >= win.from && d <= win.to;
+    });
     const voidedAmt = voidedList.reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
-    const livePayments = state.payments.filter(p => !voidedIds.has(p.orderId));
-    const dailySales = liveList.filter(o => o.orderedAt.slice(0, 10) === today).reduce((s, o) => s + o.totalAmount, 0);
-    const monthlySales = liveList.filter(o => o.orderedAt.slice(0, 7) === month).reduce((s, o) => s + o.totalAmount, 0);
-    const pending = liveList.filter(o => ["received", "processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
-    const ready = liveList.filter(o => o.stage === "ready").length;
-    const delivered = liveList.filter(o => o.stage === "delivered").length;
-    const cashCol = livePayments.filter(p => p.type === "payment" && p.method === "cash").reduce((s, p) => s + p.amount, 0);
-    const cardCol = livePayments.filter(p => p.type === "payment" && p.method === "card").reduce((s, p) => s + p.amount, 0);
-    const outstanding = liveList.reduce((s, o) => s + o.balanceDue, 0);
+
+    const rangePayments = (state.payments || []).filter(p => {
+      if (!p || voidedIds.has(p.orderId) || p.type !== "payment") return false;
+      const d = String(p.paidAt || "").slice(0, 10);
+      return !d || (d >= win.from && d <= win.to);
+    });
+
+    const periodSales = rangeOrders.reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
+    const dailySales = allLive.filter(o => o.orderedAt.slice(0, 10) === today).reduce((s, o) => s + o.totalAmount, 0);
+    const monthlySales = allLive.filter(o => o.orderedAt.slice(0, 7) === month).reduce((s, o) => s + o.totalAmount, 0);
+    const pending = rangeOrders.filter(o => ["received", "processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
+    const ready = rangeOrders.filter(o => o.stage === "ready").length;
+    const delivered = rangeOrders.filter(o => o.stage === "delivered").length;
+
+    const sumByMethod = m => rangePayments.filter(p => String(p.method || "cash").toLowerCase() === m).reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    const cashCol = sumByMethod("cash");
+    const gcashCol = sumByMethod("gcash");
+    const mayaCol = sumByMethod("maya");
+    const cardBankCol = rangePayments
+      .filter(p => ["card", "bank_transfer", "other"].indexOf(String(p.method || "").toLowerCase()) >= 0)
+      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    const totalCollected = cashCol + gcashCol + mayaCol + cardBankCol;
+    const outstanding = rangeOrders.reduce((s, o) => s + (Number(o.balanceDue) || 0), 0);
+
+    // Cashier / Staff Shift Accountability Breakdown
+    const ordCreatorById = {};
+    allLive.forEach(o => { ordCreatorById[o.id] = o.createdBy || "Store Counter"; });
+    const shiftMap = {};
+    function ensureShiftActor(name) {
+      const key = (name || "Store Counter").trim() || "Store Counter";
+      if (!shiftMap[key]) {
+        shiftMap[key] = { name: key, ordersCount: 0, billedAmount: 0, cash: 0, gcash: 0, maya: 0, cardBank: 0, totalCollected: 0 };
+      }
+      return shiftMap[key];
+    }
+    rangeOrders.forEach(o => {
+      const row = ensureShiftActor(o.createdBy || "Store Counter");
+      row.ordersCount += 1;
+      row.billedAmount = roundDec(row.billedAmount + (Number(o.totalAmount) || 0));
+    });
+    rangePayments.forEach(p => {
+      const actor = p.collectedBy || ordCreatorById[p.orderId] || "Store Counter";
+      const row = ensureShiftActor(actor);
+      const amt = Number(p.amount) || 0;
+      const m = String(p.method || "cash").toLowerCase();
+      if (m === "cash") row.cash = roundDec(row.cash + amt);
+      else if (m === "gcash") row.gcash = roundDec(row.gcash + amt);
+      else if (m === "maya") row.maya = roundDec(row.maya + amt);
+      else row.cardBank = roundDec(row.cardBank + amt);
+      row.totalCollected = roundDec(row.totalCollected + amt);
+    });
+    const shiftRows = Object.keys(shiftMap).map(k => shiftMap[k]).sort((a, b) => b.totalCollected - a.totalCollected || b.billedAmount - a.billedAmount);
 
     const svcMap = {};
-    liveList.forEach(o => {
-      o.items.forEach(i => {
-        const k = i.name + " (" + i.svc + ")";
-        svcMap[k] = (svcMap[k] || 0) + i.lineTotal;
+    rangeOrders.forEach(o => {
+      (o.items || []).forEach(i => {
+        const k = i.name + (i.svc ? (" (" + i.svc + ")") : "");
+        svcMap[k] = (svcMap[k] || 0) + (Number(i.lineTotal) || 0);
       });
     });
     const topSvcs = Object.keys(svcMap).map(k => ({ k, v: svcMap[k] })).sort((a, b) => b.v - a.v);
 
+    const presets = [
+      { id: "today",      label: "Today" },
+      { id: "yesterday",  label: "Yesterday" },
+      { id: "last_7",     label: "Last 7 Days" },
+      { id: "this_month", label: "This Month" },
+      { id: "last_month", label: "Last Month" },
+      { id: "all_time",   label: "All Time" },
+      { id: "custom",     label: "📅 Custom Dates" }
+    ];
+
     return (
-      '<div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">' +
-        '<h2 style="margin:0;font-size:19px">Business Reports — ' + escapeHtml(state.shop.name) + '</h2>' +
+      '<div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">' +
+        '<div>' +
+          '<h2 style="margin:0;font-size:19px">Business Reports — ' + escapeHtml(state.shop.name) + '</h2>' +
+          '<div style="font-size:12px;color:var(--slate-500);margin-top:2px">Showing: <b>' + escapeHtml(win.label) + '</b> · Cloud Sync Window: up to 5,000+ orders</div>' +
+        '</div>' +
         '<div class="row">' +
           (isMultiStoreOwner() ? '<button class="btn btn-outline btn-sm" data-goto-tab="multistore">🏢 All Stores (' + state.linkedStores.length + ')</button>' : '') +
-          '<button class="btn btn-primary btn-sm" id="btn-export-csv">📊 Export Excel (.xlsx)</button>' +
+          '<button class="btn btn-primary btn-sm" id="btn-export-csv">📊 Export Excel (' + rangeOrders.length + ')</button>' +
         '</div>' +
       '</div>' +
-      '<div class="grid-kpi">' +
-        kpiHtml("1. Daily Sales", fmtMoney(dailySales), "#16A34A") +
-        kpiHtml("2. Monthly Sales", fmtMoney(monthlySales), "#0284C7") +
-        kpiHtml("3. Total Orders", liveList.length, "#0284C7") +
-        kpiHtml("4. Pending Orders", pending, "#D97706") +
-        kpiHtml("5. Ready Orders", ready, "#16A34A") +
-        kpiHtml("6. Delivered Orders", delivered, "#475569") +
-        kpiHtml("7. Cash Collections", fmtMoney(cashCol), "#16A34A") +
-        kpiHtml("8. Card Collections", fmtMoney(cardCol), "#7C3AED") +
-        kpiHtml("9. Outstanding Balance", fmtMoney(outstanding), "#E11D48") +
-        kpiHtml("🚫 Voided Orders", voidedList.length + " · " + fmtMoney(voidedAmt), "#BE123C") +
+
+      '<div class="card" style="padding:11px 13px">' +
+        '<div style="font-size:12px;font-weight:800;color:var(--slate-700);margin-bottom:6px">📅 Report & Excel Date Range Filter</div>' +
+        '<div class="chips" style="margin:0">' +
+          presets.map(p => '<button type="button" class="chip ' + (win.preset === p.id ? 'active' : '') + '" data-report-preset="' + p.id + '">' + escapeHtml(p.label) + '</button>').join("") +
+        '</div>' +
+        (win.preset === "custom" ? (
+          '<div class="row" style="margin-top:10px;flex-wrap:wrap">' +
+            '<div class="field" style="flex:1;min-width:140px;margin-bottom:0"><label>From Date</label><input class="input" type="date" id="rep-date-from" value="' + escapeHtml(ui.reportDateFrom) + '"></div>' +
+            '<div class="field" style="flex:1;min-width:140px;margin-bottom:0"><label>To Date</label><input class="input" type="date" id="rep-date-to" value="' + escapeHtml(ui.reportDateTo) + '"></div>' +
+          '</div>'
+        ) : '') +
       '</div>' +
+
+      '<div class="grid-kpi">' +
+        kpiHtml("1. Period Sales", fmtMoney(periodSales), "#16A34A") +
+        kpiHtml("2. Today / Month", fmtMoney(dailySales) + " / " + fmtMoney(monthlySales), "#0284C7") +
+        kpiHtml("3. Period Orders", rangeOrders.length, "#0284C7") +
+        kpiHtml("4. Pending / Ready / Done", pending + " / " + ready + " / " + delivered, "#D97706") +
+        kpiHtml("5. 💵 Cash Collected", fmtMoney(cashCol), "#16A34A") +
+        kpiHtml("6. 📱 GCash Collected", fmtMoney(gcashCol), "#0284C7") +
+        kpiHtml("7. 💚 Maya Collected", fmtMoney(mayaCol), "#059669") +
+        kpiHtml("8. 💳 Card / Bank / Other", fmtMoney(cardBankCol), "#7C3AED") +
+        kpiHtml("9. Total Collected", fmtMoney(totalCollected), "#15803D") +
+        kpiHtml("10. Outstanding Balance", fmtMoney(outstanding), "#E11D48") +
+        kpiHtml("🚫 Voided in Period", voidedList.length + " · " + fmtMoney(voidedAmt), "#BE123C") +
+      '</div>' +
+
+      '<div class="card" style="border:1.5px solid #BAE6FD">' +
+        '<div class="row-between" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">' +
+          '<div>' +
+            '<strong>👤 Cashier / Staff Shift Accountability (' + escapeHtml(win.label) + ')</strong>' +
+            '<div style="font-size:12px;color:var(--slate-500);margin-top:2px">Exact cash drawer remittance vs GCash, Maya & Card/Bank collections per logged-in user.</div>' +
+          '</div>' +
+        '</div>' +
+        (shiftRows.length === 0
+          ? '<p style="color:var(--slate-500);font-size:13px;margin:6px 0">No orders or payments recorded in this date range.</p>'
+          : '<div style="overflow-x:auto">' +
+              '<table style="width:100%;border-collapse:collapse;font-size:12px">' +
+                '<thead><tr style="border-bottom:2px solid var(--slate-200);text-align:left;color:var(--slate-500)">' +
+                  '<th style="padding:6px 4px">Cashier / Staff</th>' +
+                  '<th style="padding:6px 4px;text-align:right">Orders</th>' +
+                  '<th style="padding:6px 4px;text-align:right">💵 Cash Drawer</th>' +
+                  '<th style="padding:6px 4px;text-align:right">📱 GCash</th>' +
+                  '<th style="padding:6px 4px;text-align:right">💚 Maya</th>' +
+                  '<th style="padding:6px 4px;text-align:right">💳 Card/Bank</th>' +
+                  '<th style="padding:6px 4px;text-align:right">Total Collected</th>' +
+                '</tr></thead>' +
+                '<tbody>' +
+                  shiftRows.map(r => (
+                    '<tr style="border-bottom:1px solid var(--slate-100)">' +
+                      '<td style="padding:8px 4px;font-weight:800">' + escapeHtml(r.name) + '<div style="font-size:11px;color:var(--slate-500);font-weight:500">Billed: ' + fmtMoney(r.billedAmount) + '</div></td>' +
+                      '<td style="padding:8px 4px;text-align:right;font-weight:700">' + r.ordersCount + '</td>' +
+                      '<td style="padding:8px 4px;text-align:right;font-weight:800;color:#16A34A">' + fmtMoney(r.cash) + '</td>' +
+                      '<td style="padding:8px 4px;text-align:right;font-weight:700;color:#0284C7">' + fmtMoney(r.gcash) + '</td>' +
+                      '<td style="padding:8px 4px;text-align:right;font-weight:700;color:#059669">' + fmtMoney(r.maya) + '</td>' +
+                      '<td style="padding:8px 4px;text-align:right;color:#7C3AED">' + fmtMoney(r.cardBank) + '</td>' +
+                      '<td style="padding:8px 4px;text-align:right;font-weight:800">' + fmtMoney(r.totalCollected) + '</td>' +
+                    '</tr>'
+                  )).join("") +
+                '</tbody>' +
+              '</table>' +
+            '</div>'
+        ) +
+      '</div>' +
+
       '<div class="card">' +
-        '<strong>10. Most Frequently Used Services</strong>' +
+        '<strong>Most Frequently Used Services (' + escapeHtml(win.label) + ')</strong>' +
         (topSvcs.length === 0
-          ? '<p style="color:var(--slate-500);font-size:13px">No billed items yet.</p>'
+          ? '<p style="color:var(--slate-500);font-size:13px">No billed items in this date range.</p>'
           : topSvcs.map(s => '<div class="row-between" style="padding:7px 0;border-bottom:1px solid var(--slate-100)"><span>' + escapeHtml(s.k) + '</span><b>' + fmtMoney(s.v) + '</b></div>').join("")
         ) +
       '</div>' +
@@ -3546,15 +3870,20 @@
           '<div style="margin-top:8px">' +
             (state.catalog.length === 0
               ? '<div style="font-size:12px;color:var(--slate-500);padding:8px 0">No items/services configured.</div>'
-              : state.catalog.map(it =>
-                  '<div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:13px;gap:8px">' +
-                    '<div><b>' + escapeHtml(it.en) + '</b> <span style="color:var(--slate-500)">(' + escapeHtml(it.svcEn) + ')</span> · <b style="color:var(--green)">' + fmtMoney(it.rate) + '/' + (it.unit === "per_kg" ? "kg" : "pc") + '</b></div>' +
-                    '<div class="row">' +
-                      '<button type="button" class="btn btn-outline btn-sm" data-pos-edit-cat="' + it.id + '" style="min-height:32px;padding:3px 9px;font-size:12px">✏️ Edit</button>' +
-                      '<button type="button" class="btn btn-rose btn-sm" data-pos-del-cat="' + it.id + '" style="min-height:32px;padding:3px 9px;font-size:12px">🗑️</button>' +
-                    '</div>' +
-                  '</div>'
-                ).join("")
+              : state.catalog.map(it => {
+                  const rng = getCatalogRangeBadge(it);
+                  return (
+                    '<div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--slate-100);font-size:13px;gap:8px">' +
+                      '<div><b>' + escapeHtml(it.en) + '</b>' +
+                        (rng ? ' <span style="display:inline-block;font-size:11px;font-weight:800;padding:1px 7px;border-radius:999px;background:#E0F2FE;color:#0369A1">⚖️ ' + escapeHtml(rng) + '</span>' : '') +
+                        ' <span style="color:var(--slate-500)">(' + escapeHtml(it.svcEn) + ')</span> · <b style="color:var(--green)">' + fmtMoney(it.rate) + '/' + unitSuffix(it.unit) + '</b></div>' +
+                      '<div class="row">' +
+                        '<button type="button" class="btn btn-outline btn-sm" data-pos-edit-cat="' + it.id + '" style="min-height:32px;padding:3px 9px;font-size:12px">✏️ Edit Price / Kg</button>' +
+                        '<button type="button" class="btn btn-rose btn-sm" data-pos-del-cat="' + it.id + '" style="min-height:32px;padding:3px 9px;font-size:12px">🗑️</button>' +
+                      '</div>' +
+                    '</div>'
+                  );
+                }).join("")
             ) +
           '</div>' +
         '</div>'
@@ -3590,31 +3919,54 @@
   }
 
   function renderCatalogItemModal(modalItem) {
+    const isLoad = modalItem.unit === "per_load";
+    const previewRange = isLoad ? buildKgRangeLabel(modalItem.minKg, modalItem.maxKg, !!modalItem.isMinLoad) : "";
     return (
       '<div class="modal-backdrop" id="modal-catalog-bg" style="z-index:95">' +
         '<div class="modal" onclick="event.stopPropagation()">' +
           '<div class="row-between" style="margin-bottom:10px">' +
-            '<strong>' + (modalItem.isNew ? '＋ Add Item / Service & Price' : '✏️ Edit Item, Service & Price') + '</strong>' +
+            '<strong>' + (modalItem.isNew ? '＋ Add Service, Kg Range & Price' : '✏️ Edit Service, Kg Range & Price') + '</strong>' +
             '<button type="button" class="btn btn-outline btn-sm" id="btn-cat-modal-close">✕</button>' +
           '</div>' +
-          '<div class="field"><label>Item / Garment Name *</label>' +
-            '<input class="input" id="cat-modal-name" placeholder="e.g. Regular Load (Kg), Shirt / Polo, Comforter" value="' + escapeHtml(modalItem.en || "") + '">' +
+          '<div class="field"><label>Service / Item Name *</label>' +
+            '<input class="input" id="cat-modal-name" placeholder="e.g. Wash by Staff (Wash, Dry, and Fold)" value="' + escapeHtml(modalItem.en || "") + '">' +
           '</div>' +
-          '<div class="field"><label>Service Type / Description *</label>' +
-            '<input class="input" id="cat-modal-svc" placeholder="e.g. Washing & Ironing, Wash Dry & Fold, Dry Cleaning" value="' + escapeHtml(modalItem.svcEn || "Washing & Ironing") + '">' +
+          '<div class="field"><label>Service Details / Description *</label>' +
+            '<input class="input" id="cat-modal-svc" placeholder="e.g. With No Detergent and No FabCon" value="' + escapeHtml(modalItem.svcEn || "Wash, Dry, and Fold") + '">' +
           '</div>' +
-          '<div class="row">' +
-            '<div class="field" style="flex:1"><label>Pricing Unit</label>' +
+          '<div class="row" style="flex-wrap:wrap">' +
+            '<div class="field" style="flex:1.2;min-width:165px"><label>Pricing Type</label>' +
               '<select class="input" id="cat-modal-unit">' +
-                '<option value="per_piece" ' + (modalItem.unit !== "per_kg" ? 'selected' : '') + '>Per Piece (pc)</option>' +
-                '<option value="per_kg" ' + (modalItem.unit === "per_kg" ? 'selected' : '') + '>Per Kilo (kg)</option>' +
+                '<option value="per_load" ' + (modalItem.unit === "per_load" ? 'selected' : '') + '>Per Load (Editable Kg Range)</option>' +
+                '<option value="per_kg" ' + (modalItem.unit === "per_kg" ? 'selected' : '') + '>Per Kilo (₱ × kg)</option>' +
+                '<option value="per_piece" ' + (modalItem.unit === "per_piece" ? 'selected' : '') + '>Per Piece (₱ × pc)</option>' +
               '</select>' +
             '</div>' +
-            '<div class="field" style="flex:1"><label>Price (PhP ₱) *</label>' +
-              '<input class="input" id="cat-modal-rate" type="number" step="0.01" min="0" placeholder="e.g. 35.00" value="' + (modalItem.rate !== "" && modalItem.rate != null ? modalItem.rate : "") + '">' +
+            '<div class="field" style="flex:1;min-width:130px"><label>Price (PhP ₱) *</label>' +
+              '<input class="input" id="cat-modal-rate" type="number" step="0.01" min="0" placeholder="e.g. 170.00" value="' + (modalItem.rate !== "" && modalItem.rate != null ? modalItem.rate : "") + '">' +
             '</div>' +
           '</div>' +
-          '<button type="button" class="btn btn-green" id="btn-cat-modal-save" style="margin-top:6px">💾 Save Item & Price</button>' +
+          (isLoad ? (
+            '<div style="background:#F0F9FF;border:1.5px solid #BAE6FD;border-radius:12px;padding:11px 12px;margin-bottom:10px">' +
+              '<div style="font-size:12px;font-weight:800;color:#0369A1;margin-bottom:8px">⚖️ Editable Kg Range for This Load Price</div>' +
+              '<div class="row">' +
+                '<div class="field" style="flex:1;margin-bottom:6px"><label>' + (modalItem.isMinLoad ? 'Minimum Load Kg *' : 'Min Kg *') + '</label>' +
+                  '<input class="input" id="cat-modal-min-kg" type="number" step="0.5" min="0" placeholder="e.g. 9 or 10" value="' + (modalItem.minKg != null && modalItem.minKg !== "" ? modalItem.minKg : "") + '">' +
+                '</div>' +
+                (!modalItem.isMinLoad ? (
+                  '<div class="field" style="flex:1;margin-bottom:6px"><label>Max Kg *</label>' +
+                    '<input class="input" id="cat-modal-max-kg" type="number" step="0.5" min="0" placeholder="e.g. 13" value="' + (modalItem.maxKg != null && modalItem.maxKg !== "" ? modalItem.maxKg : "") + '">' +
+                  '</div>'
+                ) : '') +
+              '</div>' +
+              '<label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:var(--slate-700);cursor:pointer">' +
+                '<input type="checkbox" id="cat-modal-minload" ' + (modalItem.isMinLoad ? 'checked' : '') + ' style="width:17px;height:17px">' +
+                '<span>Minimum Load Bracket (e.g. 9kg Minimum Load)</span>' +
+              '</label>' +
+              '<div style="margin-top:8px;font-size:12px;color:#0369A1">Range Badge Preview: <b>⚖️ ' + escapeHtml(previewRange) + '</b></div>' +
+            '</div>'
+          ) : '') +
+          '<button type="button" class="btn btn-green" id="btn-cat-modal-save" style="margin-top:4px">💾 Save Service, Kg Range & Price</button>' +
           (!modalItem.isNew ? '<button type="button" class="btn btn-rose" id="btn-cat-modal-delete" style="margin-top:8px">🗑️ Delete Item / Service</button>' : '') +
           '<button type="button" class="btn btn-outline" id="btn-cat-modal-cancel" style="margin-top:8px">Cancel</button>' +
         '</div>' +
@@ -3676,7 +4028,7 @@
             '<div style="border:1px solid var(--slate-200);border-radius:11px;padding:8px 10px;margin-bottom:6px">' +
               '<div class="row-between"><b style="font-size:13px">' + escapeHtml(it.name) + '</b><button type="button" class="btn btn-rose btn-sm" data-edit-remove="' + idx + '" style="min-height:28px;padding:2px 9px;font-size:11px">✕ Remove</button></div>' +
               '<div class="row" style="margin-top:6px;align-items:center">' +
-                '<label style="font-size:11px;color:var(--slate-500)">' + (it.unit === "per_kg" ? 'Kg' : 'Qty') + '</label>' +
+                '<label style="font-size:11px;color:var(--slate-500)">' + (it.unit === "per_kg" ? 'Kg' : (it.unit === "per_load" ? 'Loads' : 'Qty')) + '</label>' +
                 '<input class="input" type="number" min="0" step="' + (it.unit === "per_kg" ? '0.1' : '1') + '" data-edit-qty="' + idx + '" value="' + it.qty + '" style="width:84px;min-height:38px;padding:4px 8px">' +
                 '<label style="font-size:11px;color:var(--slate-500)">₱ Rate</label>' +
                 '<input class="input" type="number" min="0" step="0.01" data-edit-rate="' + idx + '" value="' + it.rate + '" style="width:92px;min-height:38px;padding:4px 8px">' +
@@ -3686,7 +4038,7 @@
           )).join("") +
           '<div class="row" style="margin-top:4px">' +
             '<select class="input" id="edit-add-item" style="flex:1">' +
-              state.catalog.map(c => '<option value="' + c.id + '">' + escapeHtml(c.en + ' — ' + fmtMoney(c.rate) + '/' + (c.unit === "per_kg" ? 'kg' : 'pc')) + '</option>').join("") +
+              state.catalog.map(c => '<option value="' + c.id + '">' + escapeHtml(formatCatalogCartName(c) + ' — ' + fmtMoney(c.rate) + '/' + unitSuffix(c.unit)) + '</option>').join("") +
             '</select>' +
             '<button type="button" class="btn btn-outline btn-sm" id="btn-edit-add-item" style="white-space:nowrap">＋ Add</button>' +
           '</div>' +
@@ -3753,12 +4105,13 @@
             '<div>Order No: <b>' + escapeHtml(order.orderNumber) + '</b></div>' +
             '<div>Invoice: ' + escapeHtml(order.invoiceNumber) + '</div>' +
             '<div>Date: ' + escapeHtml(order.orderedAt.slice(0, 16).replace("T", " ")) + '</div>' +
+            (order.createdBy ? '<div>Cashier: ' + escapeHtml(order.createdBy) + '</div>' : '') +
             '<div>Customer: ' + escapeHtml(order.customerName) + '</div>' +
             (order.customerMobile ? '<div>Mobile: ' + escapeHtml(order.customerMobile) + '</div>' : '') +
             '<div>Expected Ready: ' + escapeHtml(order.expectedDate.slice(0, 10)) + '</div>' +
             '<hr style="border:none;border-top:1px dashed #000">' +
             order.items.map(i =>
-              '<div class="row-between"><span>' + escapeHtml(i.name) + ' x' + (i.unit === "per_kg" ? i.qty + 'kg' : i.qty) + '</span><span>' + fmtMoney(i.lineTotal) + '</span></div>'
+              '<div class="row-between"><span>' + escapeHtml(i.name) + ' x' + (i.unit === "per_kg" ? (i.qty + 'kg') : (i.unit === "per_load" ? (i.qty + (i.qty === 1 ? ' load' : ' loads')) : i.qty)) + '</span><span>' + fmtMoney(i.lineTotal) + '</span></div>'
             ).join("") +
             '<hr style="border:none;border-top:1px dashed #000">' +
             '<div class="row-between"><span>Subtotal:</span><span>' + fmtMoney(order.subtotal) + '</span></div>' +
@@ -3766,6 +4119,7 @@
             '<div class="row-between"><span>VAT:</span><span>' + fmtMoney(order.vatAmount) + '</span></div>' +
             '<div class="row-between" style="font-weight:800;font-size:14px"><span>TOTAL:</span><span>' + fmtMoney(order.totalAmount) + '</span></div>' +
             '<div class="row-between"><span>Paid:</span><span>' + fmtMoney(order.amountPaid) + '</span></div>' +
+            (order.paymentMethod && order.paymentMethod !== "unpaid" && Number(order.amountPaid) > 0 ? '<div class="row-between"><span>Method:</span><span>' + escapeHtml(formatPayMethodLabel(order.paymentMethod)) + '</span></div>' : '') +
             '<div class="row-between" style="font-weight:800"><span>Balance Due:</span><span>' + fmtMoney(order.balanceDue) + '</span></div>' +
             '<div class="row-between"><span>Status:</span><span>' + escapeHtml(order.paymentStatus.toUpperCase()) + '</span></div>' +
             '<div style="text-align:center;margin-top:10px">' +
@@ -3805,7 +4159,9 @@
           '<p style="font-size:13px;color:var(--slate-500)">Outstanding Balance: <b>' + fmtMoney(order.balanceDue) + '</b></p>' +
           '<div class="field"><label>Amount</label><input class="input" id="collect-amt" type="number" step="0.01" value="' + order.balanceDue + '"></div>' +
           '<div class="field"><label>Payment Method</label>' +
-            '<select class="input" id="collect-method"><option value="cash">Cash</option><option value="card">Card</option><option value="bank_transfer">Bank Transfer</option></select>' +
+            '<select class="input" id="collect-method">' +
+              PAYMENT_METHODS.map(pm => '<option value="' + pm.code + '">' + escapeHtml(pm.label) + '</option>').join("") +
+            '</select>' +
           '</div>' +
           '<div class="row" style="margin-top:12px">' +
             '<button class="btn btn-outline" id="btn-cancel-pay">Cancel</button>' +
@@ -4090,17 +4446,27 @@
     const wMob = document.getElementById("pos-walkin-mobile");
     if (wMob) wMob.oninput = () => { ui.walkInMobile = wMob.value; };
 
+    const weightHelper = document.getElementById("pos-weight-helper");
+    if (weightHelper) weightHelper.oninput = () => {
+      ui.posFilterKg = weightHelper.value;
+      render();
+      const el = document.getElementById("pos-weight-helper");
+      if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {} }
+    };
+    const clearWeightHelper = document.getElementById("btn-clear-weight-helper");
+    if (clearWeightHelper) clearWeightHelper.onclick = () => { ui.posFilterKg = ""; render(); };
+
     const posAddCatBtn = document.getElementById("btn-pos-add-catalog");
     if (posAddCatBtn) posAddCatBtn.onclick = () => {
       if (!isOwnerRole()) return;
-      ui.catalogModalItem = { isNew: true, id: Date.now(), en: "", svcEn: "Washing & Ironing", unit: "per_piece", rate: "" };
+      ui.catalogModalItem = { isNew: true, id: Date.now(), en: "", svcEn: "Wash, Dry, and Fold", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, rate: "" };
       render();
     };
 
     const setOpenAddCatBtn = document.getElementById("btn-set-open-add-cat");
     if (setOpenAddCatBtn) setOpenAddCatBtn.onclick = () => {
       if (!isOwnerRole()) return;
-      ui.catalogModalItem = { isNew: true, id: Date.now(), en: "", svcEn: "Washing & Ironing", unit: "per_piece", rate: "" };
+      ui.catalogModalItem = { isNew: true, id: Date.now(), en: "", svcEn: "Wash, Dry, and Fold", unit: "per_load", minKg: 9, maxKg: 9, isMinLoad: true, rate: "" };
       render();
     };
 
@@ -4131,12 +4497,63 @@
           id: cat.id,
           en: cat.en,
           svcEn: cat.svcEn,
-          unit: cat.unit,
+          unit: cat.unit || "per_piece",
+          minKg: cat.minKg != null ? cat.minKg : 9,
+          maxKg: cat.maxKg != null ? cat.maxKg : (cat.minKg != null ? cat.minKg : 13),
+          isMinLoad: !!cat.isMinLoad,
           rate: cat.rate
         };
         render();
       };
     });
+
+    if (ui.catalogModalItem) {
+      const m = ui.catalogModalItem;
+      const syncDraftFields = () => {
+        const nEl = document.getElementById("cat-modal-name");
+        const sEl = document.getElementById("cat-modal-svc");
+        const rEl = document.getElementById("cat-modal-rate");
+        if (nEl) m.en = nEl.value;
+        if (sEl) m.svcEn = sEl.value;
+        if (rEl) m.rate = rEl.value;
+      };
+      const uSel = document.getElementById("cat-modal-unit");
+      if (uSel) uSel.onchange = () => {
+        syncDraftFields();
+        m.unit = uSel.value;
+        if (m.unit === "per_load" && (m.minKg == null || m.minKg === "")) {
+          m.minKg = 9;
+          m.maxKg = 9;
+          m.isMinLoad = true;
+        }
+        render();
+      };
+      const minInp = document.getElementById("cat-modal-min-kg");
+      if (minInp) minInp.oninput = () => {
+        syncDraftFields();
+        m.minKg = minInp.value;
+        if (m.isMinLoad) m.maxKg = minInp.value;
+      };
+      if (minInp) minInp.onchange = () => { render(); };
+      const maxInp = document.getElementById("cat-modal-max-kg");
+      if (maxInp) maxInp.oninput = () => {
+        syncDraftFields();
+        m.maxKg = maxInp.value;
+      };
+      if (maxInp) maxInp.onchange = () => { render(); };
+      const minLoadChk = document.getElementById("cat-modal-minload");
+      if (minLoadChk) minLoadChk.onchange = () => {
+        syncDraftFields();
+        m.isMinLoad = minLoadChk.checked;
+        if (m.isMinLoad) {
+          m.maxKg = m.minKg || 9;
+        } else if (Number(m.maxKg) <= Number(m.minKg)) {
+          m.minKg = Number(m.minKg) || 10;
+          m.maxKg = Number(m.minKg) + 3;
+        }
+        render();
+      };
+    }
 
     document.querySelectorAll("[data-pos-del-cat]").forEach(btn => {
       btn.onclick = (ev) => {
@@ -4157,30 +4574,48 @@
     if (catModalSave) catModalSave.onclick = () => {
       if (!isOwnerRole() || !ui.catalogModalItem) return;
       const nameVal = (document.getElementById("cat-modal-name").value || "").trim();
-      const svcVal = (document.getElementById("cat-modal-svc").value || "").trim() || "Washing & Ironing";
-      const unitVal = document.getElementById("cat-modal-unit").value === "per_kg" ? "per_kg" : "per_piece";
+      const svcVal = (document.getElementById("cat-modal-svc").value || "").trim() || "Wash, Dry, and Fold";
+      const rawUnit = document.getElementById("cat-modal-unit").value;
+      const unitVal = (rawUnit === "per_load" || rawUnit === "per_kg") ? rawUnit : "per_piece";
       const rateVal = roundDec(document.getElementById("cat-modal-rate").value);
-      if (!nameVal) { toast("Please enter the Item / Garment name."); return; }
+      if (!nameVal) { toast("Please enter the Service / Item name."); return; }
       if (rateVal <= 0) { toast("Please enter a valid price greater than ₱0.00."); return; }
 
+      const newEntry = { id: ui.catalogModalItem.isNew ? Date.now() : Number(ui.catalogModalItem.id), en: nameVal, svcEn: svcVal, unit: unitVal, rate: rateVal };
+      if (unitVal === "per_load") {
+        const minEl = document.getElementById("cat-modal-min-kg");
+        const maxEl = document.getElementById("cat-modal-max-kg");
+        const mlEl = document.getElementById("cat-modal-minload");
+        const isMinL = mlEl ? !!mlEl.checked : !!ui.catalogModalItem.isMinLoad;
+        let minK = roundDec(minEl ? minEl.value : ui.catalogModalItem.minKg);
+        let maxK = isMinL ? minK : roundDec(maxEl ? maxEl.value : ui.catalogModalItem.maxKg);
+        if (minK <= 0 && maxK <= 0) { toast("Please enter a valid Kg range (e.g. 9 or 10 to 13)."); return; }
+        if (!isMinL && maxK > 0 && maxK < minK) {
+          const tSwap = minK; minK = maxK; maxK = tSwap;
+        }
+        newEntry.minKg = minK;
+        newEntry.maxKg = maxK > 0 ? maxK : minK;
+        newEntry.isMinLoad = isMinL;
+        newEntry.kgRange = buildKgRangeLabel(newEntry.minKg, newEntry.maxKg, isMinL);
+      }
+
       if (ui.catalogModalItem.isNew) {
-        const newId = Date.now();
-        state.catalog.push({ id: newId, en: nameVal, svcEn: svcVal, unit: unitVal, rate: rateVal });
-        toast("Added " + nameVal + " (" + fmtMoney(rateVal) + ")");
+        state.catalog.push(newEntry);
+        toast("Added " + formatCatalogCartName(newEntry) + " (" + fmtMoney(rateVal) + ")");
       } else {
-        const targetId = Number(ui.catalogModalItem.id);
+        const targetId = newEntry.id;
         const idx = state.catalog.findIndex(c => Number(c.id) === targetId);
         if (idx >= 0) {
-          state.catalog[idx] = { id: targetId, en: nameVal, svcEn: svcVal, unit: unitVal, rate: rateVal };
+          state.catalog[idx] = newEntry;
         }
         const cartLine = ui.cart.find(c => Number(c.id) === targetId);
         if (cartLine) {
-          cartLine.name = nameVal;
+          cartLine.name = formatCatalogCartName(newEntry);
           cartLine.svc = svcVal;
           cartLine.unit = unitVal;
           cartLine.rate = rateVal;
         }
-        toast("Updated " + nameVal + " (" + fmtMoney(rateVal) + ")");
+        toast("Updated " + formatCatalogCartName(newEntry) + " (" + fmtMoney(rateVal) + ")");
       }
       ui.catalogModalItem = null;
       syncShopProfileAndCatalog();
@@ -4200,7 +4635,7 @@
         if (!cat) return;
         const ex = ui.cart.find(c => Number(c.id) === id);
         if (ex) ex.qty = roundDec(ex.qty + 1);
-        else ui.cart.push({ id: cat.id, name: cat.en, svc: cat.svcEn, unit: cat.unit, rate: cat.rate, qty: 1 });
+        else ui.cart.push({ id: cat.id, name: formatCatalogCartName(cat), svc: cat.svcEn, unit: cat.unit, rate: cat.rate, qty: 1 });
         render();
       };
     });
@@ -4294,6 +4729,8 @@
         balanceDue: calc.balance,
         paymentStatus: calc.paymentStatus,
         paymentMethod: ui.paymentMode === "pay_later" ? "unpaid" : ui.paymentMethod,
+        createdBy: (state.currentUser && state.currentUser.name) || "Owner",
+        createdByRole: (state.currentUser && state.currentUser.role) || "owner",
         stage: "received",
         notes: ui.notes.trim(),
         orderedAt: now.toISOString(),
@@ -4309,13 +4746,16 @@
           type: "payment",
           method: ui.paymentMethod,
           amount: calc.paid,
-          paidAt: now.toISOString()
+          paidAt: now.toISOString(),
+          collectedBy: (state.currentUser && state.currentUser.name) || "Owner",
+          collectedByRole: (state.currentUser && state.currentUser.role) || "owner"
         });
       }
 
       enqueueSync("order", order.id, "create", order);
 
       ui.cart = [];
+      ui.posFilterKg = "";
       ui.discountVal = 0;
       ui.partialPaid = 0;
       ui.notes = "";
@@ -4431,7 +4871,7 @@
         if (!cat) return;
         const existing = d.items.find(i => String(i.id) === String(cat.id));
         if (existing) existing.qty = roundDec((Number(existing.qty) || 0) + 1);
-        else d.items.push({ id: cat.id, name: cat.en, svc: cat.svcEn, unit: cat.unit, rate: Number(cat.rate) || 0, qty: 1 });
+        else d.items.push({ id: cat.id, name: formatCatalogCartName(cat), svc: cat.svcEn, unit: cat.unit, rate: Number(cat.rate) || 0, qty: 1 });
         render();
       };
       const closeEdit = () => { ui.editOrderDraft = null; render(); };
@@ -4645,13 +5085,26 @@
       };
     });
 
-    // Reports Excel (.xlsx) Summary of Orders Export
+    // Reports Date-Range Filter & Excel (.xlsx) Summary of Orders Export
+    document.querySelectorAll("[data-report-preset]").forEach(btn => {
+      btn.onclick = () => {
+        ui.reportRangePreset = btn.getAttribute("data-report-preset") || "this_month";
+        render();
+      };
+    });
+    const repFromEl = document.getElementById("rep-date-from");
+    if (repFromEl) repFromEl.onchange = () => { ui.reportDateFrom = repFromEl.value; ui.reportRangePreset = "custom"; render(); };
+    const repToEl = document.getElementById("rep-date-to");
+    if (repToEl) repToEl.onchange = () => { ui.reportDateTo = repToEl.value; ui.reportRangePreset = "custom"; render(); };
+
     const csvBtn = document.getElementById("btn-export-csv");
     if (csvBtn) csvBtn.onclick = async () => {
       try {
-        const xlsxBytes = buildOrdersSummaryXlsxBytes(liveOrders());
+        const win = computeReportDateWindow();
+        const exportList = getFilteredReportOrders();
+        const xlsxBytes = buildOrdersSummaryXlsxBytes(exportList);
         const safeShop = String(state.shop.name || "LaundryExpressPOS").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "LaundryExpressPOS";
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = win.preset === "all_time" ? "All_Time" : (win.from === win.to ? win.from : (win.from + "_to_" + win.to));
         const fileName = safeShop + "_Orders_Summary_" + dateTag + ".xlsx";
         const mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -5117,7 +5570,9 @@
       ord.amountPaid = roundDec(ord.amountPaid + amt);
       ord.balanceDue = Math.max(0, roundDec(ord.totalAmount - ord.amountPaid));
       ord.paymentStatus = ord.balanceDue <= 0.0001 ? "paid" : "partial";
-      const payRec = { id: "pay-" + Date.now(), orderId: ord.id, type: "payment", method: method, amount: amt, paidAt: new Date().toISOString() };
+      const payActor = (state.currentUser && state.currentUser.name) || "Staff";
+      const payRole = (state.currentUser && state.currentUser.role) || "staff";
+      const payRec = { id: "pay-" + Date.now(), orderId: ord.id, type: "payment", method: method, amount: amt, paidAt: new Date().toISOString(), collectedBy: payActor, collectedByRole: payRole };
       state.payments.unshift(payRec);
       enqueueSync("payment", payRec.id, "payment", payRec);
       ui.activePaymentOrder = null;

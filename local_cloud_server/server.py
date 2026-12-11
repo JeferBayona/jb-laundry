@@ -489,6 +489,11 @@ def init_db() -> None:
             db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS voided_at TEXT")
             db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS voided_by TEXT")
             db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS edit_log_json TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_by TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_by_role TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method TEXT")
+            db.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS collected_by TEXT")
+            db.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS collected_by_role TEXT")
         else:
             cols = {r["name"] for r in db.fetchall("PRAGMA table_info(shops)")}
             if "grace_ends_at" not in cols:
@@ -521,6 +526,17 @@ def init_db() -> None:
                 db.execute("ALTER TABLE orders ADD COLUMN voided_by TEXT")
             if "edit_log_json" not in o_cols:
                 db.execute("ALTER TABLE orders ADD COLUMN edit_log_json TEXT")
+            if "created_by" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN created_by TEXT")
+            if "created_by_role" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN created_by_role TEXT")
+            if "payment_method" not in o_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN payment_method TEXT")
+            p_cols = {r["name"] for r in db.fetchall("PRAGMA table_info(payments)")}
+            if "collected_by" not in p_cols:
+                db.execute("ALTER TABLE payments ADD COLUMN collected_by TEXT")
+            if "collected_by_role" not in p_cols:
+                db.execute("ALTER TABLE payments ADD COLUMN collected_by_role TEXT")
         db.execute("UPDATE shops SET app_label = name WHERE app_label IS NULL OR app_label = ''")
         db.execute("UPDATE shops SET owner_mobile = phone WHERE owner_mobile IS NULL OR owner_mobile = ''")
 
@@ -590,6 +606,48 @@ def init_db() -> None:
         db.execute("UPDATE shops SET currency = 'PHP', decimals = 2 WHERE currency != 'PHP'")
         db.execute("UPDATE subscription_payments SET currency = 'PHP' WHERE currency != 'PHP'")
         db.execute("UPDATE shops SET name = 'LaundryExpress POS', app_label = 'LaundryExpress POS' WHERE name IN ('JB Laundry', 'JB Laundry Express') AND (app_label IS NULL OR app_label IN ('', 'JB Laundry', 'JB Laundry Express'))")
+
+        # One-time catalog migration v2: seed the 6 editable Kg-range laundry load services on existing shops without overwriting future owner edits
+        already_seeded_v2 = db.fetchone("SELECT id FROM audit_logs WHERE action = 'system.catalog_v2_seeded' LIMIT 1")
+        if not already_seeded_v2:
+            old_default_names = {
+                "Regular Load (Kg)", "Shirt / Polo", "Pants / Trousers", "Jacket / Hoodie",
+                "Dress / Barong", "Blanket / Comforter", "Bedsheet", "Suit (2-Pc)"
+            }
+            for sh_row in db.fetchall("SELECT id, catalog_json FROM shops"):
+                existing_items: list[dict[str, Any]] = []
+                if sh_row.get("catalog_json"):
+                    try:
+                        existing_items = sanitize_catalog_items(json.loads(sh_row["catalog_json"])) or []
+                    except Exception:
+                        existing_items = []
+                has_load_svc = any(
+                    it.get("unit") == "per_load" or "wash by staff" in str(it.get("en") or "").lower() or "self service" in str(it.get("en") or "").lower()
+                    for it in existing_items
+                )
+                if not has_load_svc:
+                    # Keep any custom items the owner created (or Blanket/Comforter/Bedsheet add-ons), prepend the 6 new Kg-range load services
+                    kept_custom = [
+                        it for it in existing_items
+                        if it.get("en") not in old_default_names or it.get("en") in ("Blanket / Comforter", "Bedsheet")
+                    ]
+                    merged_cat = [dict(x) for x in DEFAULT_SHOP_CATALOG]
+                    used_ids = {int(x["id"]) for x in merged_cat}
+                    for cit in kept_custom:
+                        if any(x["en"].lower() == str(cit.get("en") or "").lower() for x in merged_cat):
+                            continue
+                        cid = int(cit.get("id") or 200)
+                        while cid in used_ids:
+                            cid += 1
+                        used_ids.add(cid)
+                        cp = dict(cit)
+                        cp["id"] = cid
+                        merged_cat.append(cp)
+                    db.execute("UPDATE shops SET catalog_json = ? WHERE id = ?", (json.dumps(merged_cat), sh_row["id"]))
+            db.execute(
+                "INSERT INTO audit_logs (shop_id, actor, action, details, created_at) VALUES (NULL, 'system', 'system.catalog_v2_seeded', 'Seeded editable Kg-range laundry load services', ?)",
+                (utc_now_iso(),),
+            )
 
         # Seed default demo shop if database is fresh
         existing_demo = db.fetchone("SELECT id FROM shops WHERE phone = ?", ("+639171234567",))
@@ -730,8 +788,24 @@ def serialize_order_row(r: dict[str, Any]) -> dict[str, Any]:
         "voidReason": r.get("void_reason") or "",
         "voidedAt": r.get("voided_at") or "",
         "voidedBy": r.get("voided_by") or "",
+        "createdBy": r.get("created_by") or "",
+        "createdByRole": r.get("created_by_role") or "",
+        "paymentMethod": r.get("payment_method") or "",
         "editLog": parse_edit_log(r.get("edit_log_json")),
         "synced": True,
+    }
+
+
+def serialize_payment_row(p: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": p["id"],
+        "orderId": p["order_id"],
+        "type": p["type"],
+        "method": p["method"],
+        "amount": p["amount"],
+        "paidAt": p["paid_at"],
+        "collectedBy": p.get("collected_by") or "",
+        "collectedByRole": p.get("collected_by_role") or "",
     }
 
 
@@ -808,6 +882,109 @@ def get_shop_staff_and_sessions(db: DbSession, shop_id: int, max_staff: int) -> 
     return (staff_out, [dict(x) for x in sess_rows])
 
 
+DEFAULT_SHOP_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": 101,
+        "en": "Wash by Staff (Wash, Dry, and Fold)",
+        "svcEn": "With No Detergent and No FabCon",
+        "unit": "per_load",
+        "minKg": 9.0,
+        "maxKg": 9.0,
+        "isMinLoad": True,
+        "kgRange": "9kg (Minimum Load)",
+        "rate": 170.00,
+    },
+    {
+        "id": 102,
+        "en": "Wash by Staff (Wash, Dry, and Fold)",
+        "svcEn": "With No Detergent and No FabCon",
+        "unit": "per_load",
+        "minKg": 10.0,
+        "maxKg": 13.0,
+        "isMinLoad": False,
+        "kgRange": "10-13kg",
+        "rate": 225.00,
+    },
+    {
+        "id": 103,
+        "en": "Self Service",
+        "svcEn": "Customer will Wash, Dry, and Fold",
+        "unit": "per_load",
+        "minKg": 9.0,
+        "maxKg": 9.0,
+        "isMinLoad": True,
+        "kgRange": "9kg (Minimum Load)",
+        "rate": 135.00,
+    },
+    {
+        "id": 104,
+        "en": "Self Service",
+        "svcEn": "Customer will Wash, Dry, and Fold",
+        "unit": "per_load",
+        "minKg": 10.0,
+        "maxKg": 13.0,
+        "isMinLoad": False,
+        "kgRange": "10-13kg",
+        "rate": 180.00,
+    },
+    {
+        "id": 105,
+        "en": "Service including Soap and FabCon",
+        "svcEn": "Wash, Dry, Fold (with Soap & FabCon)",
+        "unit": "per_load",
+        "minKg": 9.0,
+        "maxKg": 9.0,
+        "isMinLoad": True,
+        "kgRange": "9kg (Minimum Load)",
+        "rate": 240.00,
+    },
+    {
+        "id": 106,
+        "en": "Service including Soap and FabCon",
+        "svcEn": "Wash, Dry, Fold (with Soap & FabCon)",
+        "unit": "per_load",
+        "minKg": 10.0,
+        "maxKg": 13.0,
+        "isMinLoad": False,
+        "kgRange": "10-13kg",
+        "rate": 295.00,
+    },
+    {
+        "id": 107,
+        "en": "Blanket / Comforter",
+        "svcEn": "Washing & Drying",
+        "unit": "per_piece",
+        "rate": 180.00,
+    },
+    {
+        "id": 108,
+        "en": "Bedsheet",
+        "svcEn": "Washing & Drying",
+        "unit": "per_piece",
+        "rate": 100.00,
+    },
+]
+
+
+def format_kg_num(v: float) -> str:
+    return str(int(v)) if abs(v - round(v)) < 1e-6 else f"{v:.1f}".rstrip("0").rstrip(".")
+
+
+def build_kg_range_label(min_kg: float, max_kg: float, is_min_load: bool) -> str:
+    if is_min_load:
+        top = max_kg if max_kg > 0 else min_kg
+        return f"{format_kg_num(top)}kg (Minimum Load)" if top > 0 else "Minimum Load"
+    if min_kg > 0 and max_kg > 0:
+        if abs(min_kg - max_kg) < 1e-6:
+            return f"{format_kg_num(max_kg)}kg"
+        return f"{format_kg_num(min_kg)}-{format_kg_num(max_kg)}kg"
+    if max_kg > 0:
+        return f"Up to {format_kg_num(max_kg)}kg"
+    if min_kg > 0:
+        return f"{format_kg_num(min_kg)}kg+"
+    return ""
+
+
 def sanitize_catalog_items(raw_cat: Any) -> list[dict[str, Any]] | None:
     if not isinstance(raw_cat, list):
         return None
@@ -818,8 +995,9 @@ def sanitize_catalog_items(raw_cat: Any) -> list[dict[str, Any]] | None:
         name = str(it.get("en") or it.get("name") or "").strip()
         if not name:
             continue
-        svc = str(it.get("svcEn") or it.get("svc") or "Washing & Ironing").strip() or "Washing & Ironing"
-        unit = "per_kg" if str(it.get("unit") or "").strip() == "per_kg" else "per_piece"
+        svc = str(it.get("svcEn") or it.get("svc") or "Wash, Dry, and Fold").strip() or "Wash, Dry, and Fold"
+        raw_unit = str(it.get("unit") or "").strip()
+        unit = raw_unit if raw_unit in ("per_load", "per_kg", "per_piece") else "per_piece"
         try:
             rate = round(max(0.0, float(it.get("rate") or 0)), 2)
         except Exception:
@@ -828,13 +1006,32 @@ def sanitize_catalog_items(raw_cat: Any) -> list[dict[str, Any]] | None:
             item_id = int(it.get("id") or (idx + 1))
         except Exception:
             item_id = idx + 1
-        cleaned.append({
+        entry: dict[str, Any] = {
             "id": item_id,
             "en": name[:80],
             "svcEn": svc[:80],
             "unit": unit,
             "rate": rate,
-        })
+        }
+        if unit == "per_load":
+            try:
+                min_kg = round(max(0.0, float(it.get("minKg") or 0)), 2)
+            except Exception:
+                min_kg = 0.0
+            try:
+                max_kg = round(max(0.0, float(it.get("maxKg") or min_kg)), 2)
+            except Exception:
+                max_kg = min_kg
+            if max_kg < min_kg and max_kg > 0:
+                min_kg, max_kg = max_kg, min_kg
+            is_min_load = bool(it.get("isMinLoad"))
+            custom_lbl = str(it.get("kgRange") or "").strip()[:40]
+            computed_lbl = build_kg_range_label(min_kg, max_kg, is_min_load)
+            entry["minKg"] = min_kg
+            entry["maxKg"] = max_kg
+            entry["isMinLoad"] = is_min_load
+            entry["kgRange"] = computed_lbl or custom_lbl or "Per Load"
+        cleaned.append(entry)
     return cleaned
 
 
@@ -850,6 +1047,8 @@ def serialize_shop_payload(shop: dict[str, Any], max_staff: int | None = None) -
             parsed_cat = sanitize_catalog_items(json.loads(shop["catalog_json"]))
         except Exception:
             parsed_cat = None
+    if parsed_cat is None:
+        parsed_cat = [dict(x) for x in DEFAULT_SHOP_CATALOG]
     out: dict[str, Any] = {
         "id": int(shop["id"]),
         "name": label,
@@ -1937,10 +2136,11 @@ def handle_http_request(
             if sid_claim:
                 db.execute("UPDATE active_sessions SET shop_id = ?, last_seen_at = ? WHERE session_id = ?", (int(shop["id"]), utc_now_iso(), sid_claim))
 
-            customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
-            orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
+            customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 2500", (shop["id"],))
+            orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 5000", (shop["id"],))
             orders = [serialize_order_row(r) for r in orders_raw]
-            payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
+            payments_raw = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 5000", (shop["id"],))
+            payments = [serialize_payment_row(p) for p in payments_raw]
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             staff_list, sess_list = get_shop_staff_and_sessions(db, int(shop["id"]), limits["max_staff"]) if live_role == "owner" else ([], [])
             linked_stores, all_summary = build_linked_stores_performance(db, accessible)
@@ -2210,10 +2410,11 @@ def handle_http_request(
             if not accessible:
                 accessible = [shop]
 
-            customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 300", (shop["id"],))
-            orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 250", (shop["id"],))
+            customers = db.fetchall("SELECT * FROM customers WHERE shop_id = ? ORDER BY updated_at DESC LIMIT 2500", (shop["id"],))
+            orders_raw = db.fetchall("SELECT * FROM orders WHERE shop_id = ? ORDER BY ordered_at DESC LIMIT 5000", (shop["id"],))
             orders = [serialize_order_row(r) for r in orders_raw]
-            payments = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 250", (shop["id"],))
+            payments_raw = db.fetchall("SELECT * FROM payments WHERE shop_id = ? ORDER BY paid_at DESC LIMIT 5000", (shop["id"],))
+            payments = [serialize_payment_row(p) for p in payments_raw]
             notifs = db.fetchall("SELECT * FROM notifications WHERE shop_id = ? ORDER BY created_at DESC LIMIT 60", (shop["id"],))
             plans = db.fetchall("SELECT code, name, monthly_php, annual_php, max_employees, whatsapp_quota, sms_quota FROM plans ORDER BY monthly_php ASC")
             rel = get_current_app_release(db)
@@ -2257,6 +2458,7 @@ def handle_http_request(
         with db_session() as db:
             push_perms: dict[str, bool] = dict(OWNER_PERMISSIONS)
             push_actor = "Owner"
+            push_role = "owner"
             if claims and claims.get("scope") == "shop_user":
                 uid_claim = int(claims.get("user_id") or 0)
                 sid_claim = str(claims.get("sid") or "")
@@ -2266,6 +2468,7 @@ def handle_http_request(
                         return json_resp(401, {"ok": False, "code": "SESSION_REVOKED", "message": "Account deactivated."})
                     push_perms = parse_user_permissions(u_live)
                     push_actor = str(u_live.get("name") or u_live.get("mobile") or "Staff")
+                    push_role = str(u_live.get("role") or claims.get("role") or "staff").lower()
                 if sid_claim:
                     sess = db.fetchone("SELECT * FROM active_sessions WHERE session_id = ?", (sid_claim,))
                     if not sess:
@@ -2337,12 +2540,16 @@ def handle_http_request(
                         seq_num += 1
                     db.execute("UPDATE shops SET next_seq = ? WHERE id = ?", (seq_num, shop["id"]))
 
+                    ord_actor = str(payload.get("createdBy") or push_actor)[:60]
+                    ord_role = str(payload.get("createdByRole") or push_role)[:24]
+                    ord_pm = str(payload.get("paymentMethod") or "cash").strip().lower()[:32]
                     db.execute(
                         """INSERT INTO orders
                            (id, shop_id, order_number, invoice_number, customer_id, customer_name, customer_mobile,
                             items_json, garments, subtotal, discount_amount, vat_amount, total_amount, amount_paid,
-                            balance_due, payment_status, stage, notes, ordered_at, expected_date, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            balance_due, payment_status, stage, notes, ordered_at, expected_date, updated_at,
+                            created_by, created_by_role, payment_method)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT (shop_id, id) DO NOTHING""",
                         (
                             eid, shop["id"], order_no, payload.get("invoiceNumber", f"INV-{order_no}"),
@@ -2352,14 +2559,15 @@ def handle_http_request(
                             float(payload.get("totalAmount", 0)), float(payload.get("amountPaid", 0)), float(payload.get("balanceDue", 0)),
                             payload.get("paymentStatus", "unpaid"), payload.get("stage", "received"), payload.get("notes", ""),
                             payload.get("orderedAt", now), payload.get("expectedDate", now), now,
+                            ord_actor, ord_role, ord_pm,
                         ),
                     )
                     if float(payload.get("amountPaid", 0)) > 0:
                         db.execute(
-                            """INSERT INTO payments (id, shop_id, order_id, type, method, amount, paid_at)
-                               VALUES (?, ?, ?, 'payment', ?, ?, ?)
+                            """INSERT INTO payments (id, shop_id, order_id, type, method, amount, paid_at, collected_by, collected_by_role)
+                               VALUES (?, ?, ?, 'payment', ?, ?, ?, ?, ?)
                                ON CONFLICT (shop_id, id) DO NOTHING""",
-                            (f"initpay-{eid}", shop["id"], eid, payload.get("paymentMethod", "cash"), float(payload.get("amountPaid", 0)), payload.get("orderedAt", now)),
+                            (f"initpay-{eid}", shop["id"], eid, ord_pm if ord_pm != "unpaid" else "cash", float(payload.get("amountPaid", 0)), payload.get("orderedAt", now), ord_actor, ord_role),
                         )
 
                     mob = (payload.get("customerMobile") or "").strip()
@@ -2494,11 +2702,13 @@ def handle_http_request(
                 elif etype == "payment":
                     ord_id = payload.get("orderId") or ""
                     amt = float(payload.get("amount", 0))
+                    pay_actor = str(payload.get("collectedBy") or push_actor)[:60]
+                    pay_role = str(payload.get("collectedByRole") or push_role)[:24]
                     db.execute(
-                        """INSERT INTO payments (id, shop_id, order_id, type, method, amount, paid_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """INSERT INTO payments (id, shop_id, order_id, type, method, amount, paid_at, collected_by, collected_by_role)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT (shop_id, id) DO NOTHING""",
-                        (eid, shop["id"], ord_id, payload.get("type", "payment"), payload.get("method", "cash"), amt, payload.get("paidAt", now)),
+                        (eid, shop["id"], ord_id, payload.get("type", "payment"), payload.get("method", "cash"), amt, payload.get("paidAt", now), pay_actor, pay_role),
                     )
                     existing = db.fetchone("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop["id"], ord_id))
                     if existing:
