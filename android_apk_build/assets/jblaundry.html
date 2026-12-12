@@ -178,8 +178,8 @@
 (function() {
   const STORE_KEY = "jb_laundry_v1_state";
   const JB_BUILD_CONFIG = {
-    versionCode: /*__VER_CODE__*/ 24 /*__END_VER_CODE__*/,
-    versionName: /*__VER_NAME__*/ "1.0.24" /*__END_VER_NAME__*/,
+    versionCode: /*__VER_CODE__*/ 25 /*__END_VER_CODE__*/,
+    versionName: /*__VER_NAME__*/ "1.0.25" /*__END_VER_NAME__*/,
     productionSaasMode: /*__PROD_MODE__*/ true /*__END_PROD_MODE__*/,
     lockedCloudApiUrl: /*__CLOUD_URL__*/ "https://jb-laundry-cloud.onrender.com/api/v1" /*__END_CLOUD_URL__*/
   };
@@ -665,8 +665,8 @@
     stageFilter: "",
     customerSearch: "",
     reportRangePreset: "this_month",
-    reportDateFrom: new Date().toISOString().slice(0, 8) + "01",
-    reportDateTo: new Date().toISOString().slice(0, 10),
+    reportDateFrom: (function () { const d = new Date(); return d.getFullYear() + "-" + (d.getMonth() < 9 ? "0" : "") + (d.getMonth() + 1) + "-01"; })(),
+    reportDateTo: (function () { const d = new Date(); return d.getFullYear() + "-" + (d.getMonth() < 9 ? "0" : "") + (d.getMonth() + 1) + "-" + (d.getDate() < 10 ? "0" : "") + d.getDate(); })(),
     activeReceiptOrder: null,
     activePaymentOrder: null,
     activeHistoryCustomer: null,
@@ -865,10 +865,59 @@
     }
   }
 
+  // ===== LOCAL (DEVICE / PHILIPPINE) DATE HELPERS — never bucket sales by UTC date =====
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function localDateKey(val) {
+    if (val == null || val === "") return "";
+    const d = (val instanceof Date) ? val : new Date(val);
+    if (isNaN(d.getTime())) return String(val).slice(0, 10);
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+  }
+  function todayLocalKey() { return localDateKey(new Date()); }
+  function localDateTimeStr(val) {
+    if (val == null || val === "") return "";
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return String(val).slice(0, 16).replace("T", " ");
+    return localDateKey(d) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+  function localMonthKey(val) { return localDateKey(val).slice(0, 7); }
+  function shiftLocalDays(days) {
+    const d = new Date();
+    d.setHours(12, 0, 0, 0);
+    d.setDate(d.getDate() + days);
+    return localDateKey(d);
+  }
+
+  // All live (non-voided) payment receipts, plus reconciliation for paid orders whose
+  // payment record is missing (e.g. older/synced orders) so collections always match the Orders tab.
+  function getEffectivePayments() {
+    const voidedIds = voidedOrderIdSet();
+    const real = (state.payments || []).filter(p => p && p.type === "payment" && !voidedIds.has(p.orderId));
+    const paidByOrder = {};
+    real.forEach(p => { paidByOrder[p.orderId] = roundDec((paidByOrder[p.orderId] || 0) + (Number(p.amount) || 0)); });
+    const out = real.slice();
+    liveOrders().forEach(o => {
+      const gap = roundDec((Number(o.amountPaid) || 0) - (paidByOrder[o.id] || 0));
+      if (gap > 0.009) {
+        out.push({
+          id: "recon-" + o.id,
+          orderId: o.id,
+          type: "payment",
+          method: (o.paymentMethod && o.paymentMethod !== "unpaid") ? o.paymentMethod : "cash",
+          amount: gap,
+          paidAt: o.orderedAt,
+          collectedBy: o.createdBy || "",
+          reconciled: true
+        });
+      }
+    });
+    return out;
+  }
+
   function isReadOnly() {
     if (state.shop.subscriptionStatus === "expired_readonly") return true;
     if (state.shop.graceEndsAt) {
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayIso = todayLocalKey();
       if (todayIso > state.shop.graceEndsAt) return true;
     }
     return false;
@@ -1030,7 +1079,7 @@
         "\nTotal: " + fmtSmsMoney(order.totalAmount) +
         " | Paid: " + fmtSmsMoney(order.amountPaid) +
         (Number(order.balanceDue) > 0.001 ? (" | Bal: " + fmtSmsMoney(order.balanceDue)) : " (PAID)") +
-        "\nReady: " + String(order.expectedDate || "").slice(0, 10) +
+        "\nReady: " + localDateKey(order.expectedDate) +
         trackLine +
         "\nThank you!";
     }
@@ -1058,7 +1107,7 @@
       return "*" + state.shop.name + "*" + shopDetails + "\n\nDear Customer,\nYour laundry order has been received successfully.\n\nOrder No: *" + order.orderNumber +
         "*\nTotal: *" + fmtMoney(order.totalAmount) + "*\nPaid: " + fmtMoney(order.amountPaid) +
         "\nBalance Due: " + fmtMoney(order.balanceDue) +
-        "\nExpected Ready: " + String(order.expectedDate || "").slice(0, 10) +
+        "\nExpected Ready: " + localDateKey(order.expectedDate) +
         trackLine +
         "\n\nThank you for choosing " + state.shop.name + ".";
     }
@@ -1665,8 +1714,9 @@
           if (manualTrigger) toast("Shop account suspended by JB Technologies Admin.");
         } else if (pushRes.ok) {
           const pushedUuids = new Set(opsBatch.map(op => op.operation_uuid));
+          const pushedOrdIds = new Set(opsBatch.filter(op => op.entity_type === "order").map(op => op.entity_client_uuid));
           state.syncQueue = state.syncQueue.filter(op => !pushedUuids.has(op.operation_uuid));
-          state.orders.forEach(ord => { if (ord) ord.synced = true; });
+          state.orders.forEach(ord => { if (ord && pushedOrdIds.has(ord.id)) ord.synced = true; });
           saveCurrentStoreVault();
           changed = true;
           if (manualTrigger) toast("Synced with LaundryExpress POS Cloud!");
@@ -1843,7 +1893,7 @@
           const sigOf = o => [o.id, o.stage, o.amountPaid, o.paymentStatus, o.totalAmount, !!o.voided, (o.editLog || []).length, o.customerName, o.createdBy || ""];
           // Merge pulled orders with any older local archived orders beyond 5,000 window so history is never truncated
           const pulledIds = new Set(pull.orders.map(o => o.id));
-          const olderArchived = (state.orders || []).filter(o => o && o.synced && !pulledIds.has(o.id));
+          const olderArchived = (state.orders || []).filter(o => o && !pulledIds.has(o.id));
           const mergedOrders = pull.orders.concat(olderArchived);
           const prevSig = JSON.stringify(state.orders.map(sigOf));
           const nextSig = JSON.stringify(mergedOrders.map(sigOf));
@@ -2290,7 +2340,7 @@
     pushLine("Order No : " + (order.orderNumber || "JB-1001"));
     pushRaw([0x1B, 0x45, 0x00]);
     pushLine("Invoice  : " + (order.invoiceNumber || ""));
-    pushLine("Date     : " + String(order.orderedAt || new Date().toISOString()).slice(0, 16).replace("T", " "));
+    pushLine("Date     : " + localDateTimeStr(order.orderedAt || new Date().toISOString()));
     if (order.createdBy) {
       pushLine("Cashier  : " + order.createdBy);
     }
@@ -2299,7 +2349,7 @@
       pushLine("Mobile   : " + order.customerMobile);
     }
     if (order.expectedDate) {
-      pushLine("Ready By : " + String(order.expectedDate).slice(0, 10));
+      pushLine("Ready By : " + localDateKey(order.expectedDate));
     }
     pushLine(divider);
 
@@ -2712,7 +2762,7 @@
 
     (ordersList || []).forEach((o, i) => {
       const r = i + 2;
-      const cleanDate = String(o.orderedAt || "").slice(0, 16).replace("T", " ");
+      const cleanDate = localDateTimeStr(o.orderedAt);
       rowsXml += '<row r="' + r + '">' +
         strCell("A" + r, o.orderNumber || "", 0) +
         strCell("B" + r, o.invoiceNumber || "", 0) +
@@ -2990,13 +3040,13 @@
           prefix: state.shop.prefix,
           subscriptionPlan: state.shop.subscriptionPlan,
           subscriptionStatus: state.shop.subscriptionStatus,
-          today_orders: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).length,
-          today_sales: liveOrders().filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
-          month_sales: liveOrders().reduce((s, o) => s + o.totalAmount, 0),
-          total_orders: state.orders.length,
-          total_sales: liveOrders().reduce((s, o) => s + o.totalAmount, 0),
-          collected_amount: state.orders.reduce((s, o) => s + o.amountPaid, 0),
-          outstanding_balance: state.orders.reduce((s, o) => s + o.balanceDue, 0),
+          today_orders: liveOrders().filter(o => localDateKey(o.orderedAt) === todayLocalKey()).length,
+          today_sales: liveOrders().filter(o => localDateKey(o.orderedAt) === todayLocalKey()).reduce((s, o) => s + (Number(o.totalAmount) || 0), 0),
+          month_sales: liveOrders().filter(o => localMonthKey(o.orderedAt) === todayLocalKey().slice(0, 7)).reduce((s, o) => s + (Number(o.totalAmount) || 0), 0),
+          total_orders: liveOrders().length,
+          total_sales: liveOrders().reduce((s, o) => s + (Number(o.totalAmount) || 0), 0),
+          collected_amount: liveOrders().reduce((s, o) => s + (Number(o.amountPaid) || 0), 0),
+          outstanding_balance: liveOrders().reduce((s, o) => s + (Number(o.balanceDue) || 0), 0),
           pending_count: state.orders.filter(o => o.stage === "received").length,
           processing_count: state.orders.filter(o => ["processing", "washing", "ironing"].indexOf(o.stage) >= 0).length,
           ready_count: state.orders.filter(o => o.stage === "ready").length,
@@ -3087,8 +3137,8 @@
           appLabel: state.shop.name,
           isBranch: false,
           prefix: state.shop.prefix || "JB",
-          today_sales: liveOrders().filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).reduce((s, o) => s + o.totalAmount, 0),
-          today_orders: state.orders.filter(o => o.orderedAt.slice(0, 10) === new Date().toISOString().slice(0, 10)).length,
+          today_sales: liveOrders().filter(o => localDateKey(o.orderedAt) === todayLocalKey()).reduce((s, o) => s + (Number(o.totalAmount) || 0), 0),
+          today_orders: liveOrders().filter(o => localDateKey(o.orderedAt) === todayLocalKey()).length,
           ready_count: state.orders.filter(o => o.stage === "ready").length
         }];
     const sum = state.allStoresSummary || {};
@@ -3127,15 +3177,21 @@
   }
 
   function renderDashboard() {
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = todayLocalKey();
     const liveList = liveOrders();
-    const todayOrders = liveList.filter(o => o.orderedAt.slice(0, 10) === todayStr);
-    const todaySales = todayOrders.reduce((s, o) => s + o.totalAmount, 0);
+    const todayOrders = liveList.filter(o => localDateKey(o.orderedAt) === todayStr);
+    const todaySales = todayOrders.reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
+    const todayCollected = getEffectivePayments()
+      .filter(p => localDateKey(p.paidAt) === todayStr)
+      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    const totalSalesAll = liveList.reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
+    const totalPaidAll = liveList.reduce((s, o) => s + (Number(o.amountPaid) || 0), 0);
+    const paidOrdersCount = liveList.filter(o => (Number(o.amountPaid) || 0) > 0).length;
     const pending = liveList.filter(o => o.stage === "received").length;
     const processing = liveList.filter(o => ["processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
     const ready = liveList.filter(o => o.stage === "ready").length;
     const delivered = liveList.filter(o => o.stage === "delivered").length;
-    const outstanding = liveList.reduce((s, o) => s + o.balanceDue, 0);
+    const outstanding = liveList.reduce((s, o) => s + (Number(o.balanceDue) || 0), 0);
 
     return (
       renderMultiStoreBar() +
@@ -3145,6 +3201,9 @@
       '<div class="grid-kpi">' +
         kpiHtml(t("todayOrders"), todayOrders.length, "#0284C7") +
         kpiHtml(t("todaySales"), fmtMoney(todaySales), "#16A34A") +
+        kpiHtml("Today's Collected (Paid)", fmtMoney(todayCollected), "#15803D") +
+        kpiHtml("Total Sales (" + liveList.length + " Orders)", fmtMoney(totalSalesAll), "#0F172A") +
+        kpiHtml("Total Paid (" + paidOrdersCount + " Paid)", fmtMoney(totalPaidAll), "#059669") +
         kpiHtml(t("pending"), pending, "#2563EB") +
         kpiHtml(t("processing"), processing, "#0891B2") +
         kpiHtml(t("ready"), ready, "#16A34A") +
@@ -3392,7 +3451,7 @@
                   '</div>' +
                   '<div style="margin-top:6px;font-weight:700;color:#475569">' + escapeHtml(o.customerName) + (o.customerMobile ? ' · ' + escapeHtml(o.customerMobile) : '') + ' · <span style="text-decoration:line-through">' + fmtMoney(o.totalAmount) + '</span></div>' +
                   '<div style="font-size:12px;color:#9F1239;margin-top:4px">Reason: <b>' + escapeHtml(o.voidReason || "Not specified") + '</b></div>' +
-                  '<div style="font-size:11px;color:var(--slate-500);margin-top:2px">Voided by ' + escapeHtml(o.voidedBy || "Staff") + (o.voidedAt ? ' · ' + escapeHtml(String(o.voidedAt).slice(0, 16).replace("T", " ")) : '') + '</div>' +
+                  '<div style="font-size:11px;color:var(--slate-500);margin-top:2px">Voided by ' + escapeHtml(o.voidedBy || "Staff") + (o.voidedAt ? ' · ' + escapeHtml(localDateTimeStr(o.voidedAt)) : '') + '</div>' +
                   (Number(o.amountPaid) > 0 ? '<div style="font-size:12px;font-weight:800;color:#B45309;margin-top:4px">Refund to customer: ' + fmtMoney(o.amountPaid) + ' (excluded from collections)</div>' : '') +
                   '<div class="chips" style="margin-top:10px">' +
                     '<button class="btn btn-outline btn-sm" data-view-receipt="' + o.id + '">🧾 View Receipt</button>' +
@@ -3415,7 +3474,7 @@
                 '</div>' +
                 '<div style="margin-top:6px;font-weight:700">' + escapeHtml(o.customerName) + (o.customerMobile ? ' · ' + escapeHtml(o.customerMobile) : '') + '</div>' +
                 '<div style="font-size:12px;color:var(--slate-500);margin-top:3px">' +
-                  'Ordered: ' + o.orderedAt.slice(0, 16).replace("T", " ") + ' · Ready: ' + o.expectedDate.slice(0, 10) +
+                  'Ordered: ' + localDateTimeStr(o.orderedAt) + ' · Ready: ' + localDateKey(o.expectedDate) +
                   (o.createdBy ? (' · Cashier: <b>' + escapeHtml(o.createdBy) + '</b>') : '') +
                   (o.paymentMethod && o.paymentMethod !== "unpaid" ? (' · ' + escapeHtml(formatPayMethodLabel(o.paymentMethod))) : '') +
                 '</div>' +
@@ -3491,7 +3550,7 @@
 
   function computeReportDateWindow() {
     const now = new Date();
-    const todayIso = now.toISOString().slice(0, 10);
+    const todayIso = todayLocalKey();
     const preset = ui.reportRangePreset || "this_month";
     let from = ui.reportDateFrom || todayIso;
     let to = ui.reportDateTo || todayIso;
@@ -3502,12 +3561,12 @@
       to = todayIso;
       label = "Today (" + todayIso + ")";
     } else if (preset === "yesterday") {
-      const y = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
+      const y = shiftLocalDays(-1);
       from = y;
       to = y;
       label = "Yesterday (" + y + ")";
     } else if (preset === "last_7") {
-      const s = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+      const s = shiftLocalDays(-6);
       from = s;
       to = todayIso;
       label = "Last 7 Days (" + s + " to " + todayIso + ")";
@@ -3516,12 +3575,12 @@
       to = todayIso;
       label = "This Month (" + todayIso.slice(0, 7) + ")";
     } else if (preset === "last_month") {
-      const yr = now.getUTCFullYear();
-      const mo = now.getUTCMonth();
-      const firstLastMo = new Date(Date.UTC(mo === 0 ? yr - 1 : yr, mo === 0 ? 11 : mo - 1, 1));
-      const endLastMo = new Date(Date.UTC(yr, mo, 0));
-      from = firstLastMo.toISOString().slice(0, 10);
-      to = endLastMo.toISOString().slice(0, 10);
+      const yr = now.getFullYear();
+      const mo = now.getMonth();
+      const firstLastMo = new Date(mo === 0 ? yr - 1 : yr, mo === 0 ? 11 : mo - 1, 1, 12, 0, 0);
+      const endLastMo = new Date(yr, mo, 0, 12, 0, 0);
+      from = localDateKey(firstLastMo);
+      to = localDateKey(endLastMo);
       label = "Last Month (" + from.slice(0, 7) + ")";
     } else if (preset === "all_time") {
       from = "2000-01-01";
@@ -3539,7 +3598,7 @@
   function getFilteredReportOrders() {
     const win = computeReportDateWindow();
     return liveOrders().filter(o => {
-      const d = String(o.orderedAt || "").slice(0, 10);
+      const d = localDateKey(o.orderedAt);
       return d >= win.from && d <= win.to;
     });
   }
@@ -3551,25 +3610,25 @@
     const allLive = liveOrders();
     const voidedIds = voidedOrderIdSet();
     const rangeOrders = allLive.filter(o => {
-      const d = String(o.orderedAt || "").slice(0, 10);
+      const d = localDateKey(o.orderedAt);
       return d >= win.from && d <= win.to;
     });
     const voidedList = state.orders.filter(o => {
       if (!o || !o.voided) return false;
-      const d = String(o.orderedAt || "").slice(0, 10);
+      const d = localDateKey(o.orderedAt);
       return d >= win.from && d <= win.to;
     });
     const voidedAmt = voidedList.reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
 
-    const rangePayments = (state.payments || []).filter(p => {
-      if (!p || voidedIds.has(p.orderId) || p.type !== "payment") return false;
-      const d = String(p.paidAt || "").slice(0, 10);
+    const rangePayments = getEffectivePayments().filter(p => {
+      if (!p || voidedIds.has(p.orderId)) return false;
+      const d = localDateKey(p.paidAt);
       return !d || (d >= win.from && d <= win.to);
     });
 
     const periodSales = rangeOrders.reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
-    const dailySales = allLive.filter(o => o.orderedAt.slice(0, 10) === today).reduce((s, o) => s + o.totalAmount, 0);
-    const monthlySales = allLive.filter(o => o.orderedAt.slice(0, 7) === month).reduce((s, o) => s + o.totalAmount, 0);
+    const dailySales = allLive.filter(o => localDateKey(o.orderedAt) === today).reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
+    const monthlySales = allLive.filter(o => localMonthKey(o.orderedAt) === month).reduce((s, o) => s + (Number(o.totalAmount) || 0), 0);
     const pending = rangeOrders.filter(o => ["received", "processing", "washing", "ironing"].indexOf(o.stage) >= 0).length;
     const ready = rangeOrders.filter(o => o.stage === "ready").length;
     const delivered = rangeOrders.filter(o => o.stage === "delivered").length;
@@ -4311,7 +4370,7 @@
           (history.length > 0 ? (
             '<div style="margin-top:10px;font-size:11px;color:var(--slate-500)">' +
               '<div style="font-weight:800;margin-bottom:4px">AUDIT HISTORY</div>' +
-              history.map(h => '<div style="padding:3px 0;border-top:1px solid var(--slate-100)">' + escapeHtml(String(h.at || "").slice(0, 16).replace("T", " ")) + ' · <b>' + escapeHtml(h.by || "") + '</b> · ' + escapeHtml(h.summary || h.action || "") + '</div>').join("") +
+              history.map(h => '<div style="padding:3px 0;border-top:1px solid var(--slate-100)">' + escapeHtml(localDateTimeStr(h.at)) + ' · <b>' + escapeHtml(h.by || "") + '</b> · ' + escapeHtml(h.summary || h.action || "") + '</div>').join("") +
             '</div>'
           ) : '') +
           '<div class="row" style="margin-top:12px">' +
@@ -4357,11 +4416,11 @@
             '<hr style="border:none;border-top:1px dashed #000">' +
             '<div>Order No: <b>' + escapeHtml(order.orderNumber) + '</b></div>' +
             '<div>Invoice: ' + escapeHtml(order.invoiceNumber) + '</div>' +
-            '<div>Date: ' + escapeHtml(order.orderedAt.slice(0, 16).replace("T", " ")) + '</div>' +
+            '<div>Date: ' + escapeHtml(localDateTimeStr(order.orderedAt)) + '</div>' +
             (order.createdBy ? '<div>Cashier: ' + escapeHtml(order.createdBy) + '</div>' : '') +
             '<div>Customer: ' + escapeHtml(order.customerName) + '</div>' +
             (order.customerMobile ? '<div>Mobile: ' + escapeHtml(order.customerMobile) + '</div>' : '') +
-            '<div>Expected Ready: ' + escapeHtml(order.expectedDate.slice(0, 10)) + '</div>' +
+            '<div>Expected Ready: ' + escapeHtml(localDateKey(order.expectedDate)) + '</div>' +
             '<hr style="border:none;border-top:1px dashed #000">' +
             order.items.map(i =>
               '<div class="row-between"><span>' + escapeHtml(i.name) + ' x' + (i.unit === "per_kg" ? (i.qty + 'kg') : (i.unit === "per_load" ? (i.qty + (i.qty === 1 ? ' load' : ' loads')) : i.qty)) + '</span><span>' + fmtMoney(i.lineTotal) + '</span></div>'
@@ -5000,7 +5059,7 @@
       const exp = new Date(now.getTime() + ui.readyDays * 86400000);
 
       const order = {
-        id: "ord-" + Date.now(),
+        id: "ord-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
         orderNumber: orderNo,
         invoiceNumber: invNo,
         shopName: state.shop.name,
@@ -5033,7 +5092,7 @@
       state.orders.unshift(order);
       if (calc.paid > 0) {
         state.payments.unshift({
-          id: "pay-" + Date.now(),
+          id: "pay-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
           orderId: order.id,
           type: "payment",
           method: ui.paymentMethod,
@@ -5133,7 +5192,7 @@
           customerName: ord.customerName || "",
           customerMobile: ord.customerMobile || "",
           notes: ord.notes || "",
-          expectedDate: String(ord.expectedDate || "").slice(0, 10),
+          expectedDate: localDateKey(ord.expectedDate),
           discountVal: Number(ord.discountAmount) || 0,
           applyTax: hadTax,
           taxRate: inferredRate > 0 ? inferredRate : 12.0,
@@ -5226,7 +5285,7 @@
         if (newName !== (ord.customerName || "")) changes.push("Customer -> " + newName);
         if (newMob !== (ord.customerMobile || "")) changes.push("Mobile -> " + (newMob || "none"));
         if (newNotes !== (ord.notes || "")) changes.push("Notes updated");
-        const dateChanged = d.expectedDate && d.expectedDate !== String(ord.expectedDate || "").slice(0, 10);
+        const dateChanged = d.expectedDate && d.expectedDate !== localDateKey(ord.expectedDate);
         if (dateChanged) changes.push("Ready date -> " + d.expectedDate);
         if (changes.length === 0) { toast("No changes to save."); return; }
         const reason = (d.reason || "").trim();
@@ -5903,7 +5962,7 @@
       ord.paymentStatus = ord.balanceDue <= 0.0001 ? "paid" : "partial";
       const payActor = (state.currentUser && state.currentUser.name) || "Staff";
       const payRole = (state.currentUser && state.currentUser.role) || "staff";
-      const payRec = { id: "pay-" + Date.now(), orderId: ord.id, type: "payment", method: method, amount: amt, paidAt: new Date().toISOString(), collectedBy: payActor, collectedByRole: payRole };
+      const payRec = { id: "pay-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6), orderId: ord.id, type: "payment", method: method, amount: amt, paidAt: new Date().toISOString(), collectedBy: payActor, collectedByRole: payRole };
       state.payments.unshift(payRec);
       enqueueSync("payment", payRec.id, "payment", payRec);
       ui.activePaymentOrder = null;

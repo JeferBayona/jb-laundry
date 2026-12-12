@@ -1256,8 +1256,18 @@ def build_linked_stores_performance(
     db: DbSession,
     shops_list: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    today_prefix = utc_now().strftime("%Y-%m-%d") + "%"
-    month_prefix = utc_now().strftime("%Y-%m") + "%"
+    # Bucket "today" / "this month" by Philippine local time (UTC+8), not UTC.
+    # ordered_at is stored as a UTC ISO string, so convert local day/month boundaries to UTC ranges.
+    ph_offset = timedelta(hours=8)
+    ph_now = utc_now() + ph_offset
+    ph_day_start = ph_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    ph_month_start = ph_day_start.replace(day=1)
+    ph_next_month = (ph_month_start + timedelta(days=32)).replace(day=1)
+    iso_fmt = "%Y-%m-%dT%H:%M:%S"
+    day_from = (ph_day_start - ph_offset).strftime(iso_fmt)
+    day_to = (ph_day_start + timedelta(days=1) - ph_offset).strftime(iso_fmt)
+    month_from = (ph_month_start - ph_offset).strftime(iso_fmt)
+    month_to = (ph_next_month - ph_offset).strftime(iso_fmt)
     stores_perf: list[dict[str, Any]] = []
     totals = {
         "store_count": len(shops_list),
@@ -1282,16 +1292,16 @@ def build_linked_stores_performance(
                  COALESCE(SUM(total_amount), 0) AS total_sales,
                  COALESCE(SUM(amount_paid), 0) AS collected_amount,
                  COALESCE(SUM(balance_due), 0) AS outstanding_balance,
-                 COALESCE(SUM(CASE WHEN ordered_at LIKE ? THEN 1 ELSE 0 END), 0) AS today_orders,
-                 COALESCE(SUM(CASE WHEN ordered_at LIKE ? THEN total_amount ELSE 0 END), 0) AS today_sales,
-                 COALESCE(SUM(CASE WHEN ordered_at LIKE ? THEN total_amount ELSE 0 END), 0) AS month_sales,
+                 COALESCE(SUM(CASE WHEN ordered_at >= ? AND ordered_at < ? THEN 1 ELSE 0 END), 0) AS today_orders,
+                 COALESCE(SUM(CASE WHEN ordered_at >= ? AND ordered_at < ? THEN total_amount ELSE 0 END), 0) AS today_sales,
+                 COALESCE(SUM(CASE WHEN ordered_at >= ? AND ordered_at < ? THEN total_amount ELSE 0 END), 0) AS month_sales,
                  COALESCE(SUM(CASE WHEN stage = 'received' THEN 1 ELSE 0 END), 0) AS pending_count,
                  COALESCE(SUM(CASE WHEN stage IN ('processing', 'washing', 'ironing') THEN 1 ELSE 0 END), 0) AS processing_count,
                  COALESCE(SUM(CASE WHEN stage = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count,
                  COALESCE(SUM(CASE WHEN stage = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered_count
                FROM orders
                WHERE shop_id = ? AND COALESCE(voided, 0) = 0""",
-            (today_prefix, today_prefix, month_prefix, sid),
+            (day_from, day_to, day_from, day_to, month_from, month_to, sid),
         ) or {}
 
         item = {

@@ -1,6 +1,6 @@
 {
-    "version_code":  24,
-    "version_name":  "1.0.24",
-    "release_notes":  "Added Auto-Split Total Kg into Multiple Loads \u0026 Services (e.g. 15kg automatically splits into 1x 10-13kg + 1x 9kg Maximum Load), Optional 12% Tax per order, and Maximum Load terminology.",
+    "version_code":  25,
+    "version_name":  "1.0.25",
+    "release_notes":  "Fixed Dashboard \u0026 Reports Total Sales bug (switched all date \u0026 today/month sales bucketing from UTC to local Philippine time so pre-8:00 AM \u0026 paid orders are never excluded, added Total Sales \u0026 Total Paid KPIs, and reconciled paid order collections).",
     "force_update":  false
 }
